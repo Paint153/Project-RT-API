@@ -1,0 +1,675 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Car Detection Portal</title>
+
+<style>
+:root {
+    --bg: #f4f7fb;
+    --card: #fff;
+    --line: #dde3ec;
+    --text: #1f2937;
+    --muted: #667085;
+    --blue: #316ac5;
+    --blue-light: #edf3ff;
+    --green: #27a85a;
+    --red: #b42318;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", Tahoma, sans-serif;
+}
+
+button,
+input {
+    font: inherit;
+}
+
+.shell {
+    max-width: 1240px;
+    margin: auto;
+    padding: 24px 28px;
+}
+
+.page-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    margin-bottom: 20px;
+}
+
+.page-header h1 {
+    margin: 0;
+    font-size: 22px;
+}
+
+.page-header p {
+    margin: 5px 0 0;
+    color: var(--muted);
+    font-size: 14px;
+}
+
+.ready {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 14px;
+}
+
+.ready::before {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    content: "";
+}
+
+.tabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 1px solid var(--line);
+}
+
+.tab {
+    padding: 12px 20px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+}
+
+.tab.active {
+    border-bottom-color: var(--blue);
+    color: var(--blue);
+    font-weight: 600;
+}
+
+.view {
+    display: none;
+}
+
+.view.active {
+    display: block;
+}
+
+#uploadView {
+    display: none;
+    grid-template-columns: minmax(0, 1.4fr) minmax(300px, 0.9fr);
+    gap: 24px;
+    padding-top: 18px;
+}
+
+#uploadView.active {
+    display: grid;
+}
+
+.card {
+    min-width: 0;
+    padding: 22px;
+    border: 1px solid var(--line);
+    background: var(--card);
+}
+
+.card h2 {
+    margin: 0 0 16px;
+    font-size: 16px;
+}
+
+.drop {
+    min-height: 220px;
+    padding: 24px;
+    border: 1px dashed #8da7c7;
+    background: #fdfefe;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    cursor: pointer;
+    transition: background .15s, border-color .15s;
+}
+
+.drop:hover,
+.drop.drag {
+    border-color: var(--blue);
+    background: var(--blue-light);
+}
+
+.drop input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    clip-path: inset(50%);
+}
+
+.upload-icon {
+    margin-bottom: 8px;
+    color: #5574a7;
+    font-size: 38px;
+    line-height: 1;
+}
+
+.drop-title {
+    color: #30343b;
+    font-size: 14px;
+}
+
+.drop-hint {
+    margin-top: 6px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.selected-file {
+    max-width: 100%;
+    margin-top: 10px;
+    color: var(--blue);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
+.controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: 18px;
+    margin-top: 22px;
+}
+
+.control-label {
+    display: block;
+    margin-bottom: 8px;
+    color: #30343b;
+    font-size: 13px;
+}
+
+.model-name {
+    display: inline-block;
+    margin-bottom: 18px;
+    padding: 8px 11px;
+    border: 1px solid var(--line);
+    background: #fafbfd;
+    color: #44546a;
+    font-size: 13px;
+}
+
+.confidence-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.confidence-row input {
+    width: min(280px, 100%);
+    accent-color: var(--blue);
+}
+
+.confidence-value {
+    min-width: 36px;
+    color: #30343b;
+    font-size: 13px;
+}
+
+.primary {
+    min-height: 40px;
+    padding: 10px 22px;
+    border: 0;
+    background: var(--blue);
+    color: white;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.primary:hover:not(:disabled) {
+    background: #2858a5;
+}
+
+.primary:disabled {
+    cursor: not-allowed;
+    opacity: .55;
+}
+
+.preview-card {
+    display: flex;
+    flex-direction: column;
+}
+
+.preview {
+    min-height: 300px;
+    flex: 1;
+    padding: 12px;
+    background: #edf1f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+}
+
+.preview canvas {
+    display: none;
+    width: 100%;
+    max-height: 500px;
+    object-fit: contain;
+}
+
+.preview.has-image canvas {
+    display: block;
+}
+
+.placeholder {
+    color: #8a94a3;
+    font-size: 14px;
+    text-align: center;
+}
+
+.preview.has-image .placeholder {
+    display: none;
+}
+
+.result-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 16px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.result-count {
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.message {
+    min-height: 20px;
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.message.error {
+    color: var(--red);
+}
+
+#historyView {
+    padding-top: 18px;
+}
+
+.history-card {
+    overflow-x: auto;
+}
+
+.history-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+.history-header h2 {
+    margin: 0;
+}
+
+.secondary {
+    padding: 7px 12px;
+    border: 1px solid var(--line);
+    background: white;
+    color: #44546a;
+    cursor: pointer;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+}
+
+th,
+td {
+    padding: 12px 10px;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    vertical-align: top;
+}
+
+th {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.empty-row {
+    color: var(--muted);
+    text-align: center;
+}
+
+@media (max-width: 850px) {
+    .shell {
+        padding: 18px;
+    }
+
+    #uploadView.active {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media (max-width: 560px) {
+    .page-header {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .controls {
+        grid-template-columns: 1fr;
+    }
+
+    .primary {
+        width: 100%;
+    }
+
+    .tab {
+        padding: 12px 14px;
+    }
+}
+</style>
+</head>
+
+<body>
+<main class="shell">
+    <header class="page-header">
+        <div>
+            <h1>Car Detection Portal</h1>
+            <p>ตรวจจับรถจากภาพด้วย RT-DETR</p>
+        </div>
+        <span class="ready">Ready</span>
+    </header>
+
+    <nav class="tabs" aria-label="เมนูหลัก">
+        <button class="tab active" type="button" data-view="uploadView" aria-selected="true">Car Detection</button>
+        <button class="tab" type="button" data-view="historyView" aria-selected="false">History</button>
+    </nav>
+
+    <section id="uploadView" class="view active">
+        <div class="card">
+            <h2>Upload Detection</h2>
+
+            <label class="drop" id="dropZone" for="fileInput">
+                <input id="fileInput" type="file" accept="image/*">
+                <span class="upload-icon" aria-hidden="true">☁</span>
+                <span class="drop-title">ลากและวางรูปภาพรถที่นี่ หรือคลิกเพื่อเลือกไฟล์</span>
+                <span class="drop-hint">รองรับ JPG, PNG, BMP และไฟล์ภาพทั่วไป</span>
+                <span class="selected-file" id="selectedFile">ยังไม่ได้เลือกไฟล์</span>
+            </label>
+
+            <div class="controls">
+                <div>
+                    <span class="control-label">Active Model</span>
+                    <div class="model-name">RT-DETR (Car Detection)</div>
+                    <label class="control-label" for="confidence">Confidence Threshold</label>
+                    <div class="confidence-row">
+                        <input id="confidence" type="range" min="0.05" max="0.95" step="0.05" value="0.50">
+                        <span class="confidence-value" id="confidenceValue">0.50</span>
+                    </div>
+                </div>
+                <button class="primary" id="detectButton" type="button" disabled>Run Detection</button>
+            </div>
+            <p class="message" id="message" role="status" aria-live="polite"></p>
+        </div>
+
+        <div class="card preview-card">
+            <h2>Detection Preview</h2>
+            <div class="preview" id="preview">
+                <canvas id="resultCanvas"></canvas>
+                <span class="placeholder">เลือกรูปภาพเพื่อแสดงตัวอย่าง</span>
+            </div>
+            <div class="result-summary">
+                <span>ผลการตรวจจับ</span>
+                <span class="result-count" id="resultCount">รถที่พบ: -</span>
+            </div>
+        </div>
+    </section>
+
+    <section id="historyView" class="view">
+        <div class="card history-card">
+            <div class="history-header">
+                <h2>Detection History</h2>
+                <button class="secondary" id="refreshHistory" type="button">Refresh</button>
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Time</th>
+                        <th>Channel</th>
+                        <th>Source</th>
+                        <th>Cars</th>
+                        <th>Confidence</th>
+                        <th>Status</th>
+                    </tr>
+                </thead>
+                <tbody id="historyRows">
+                    <tr><td class="empty-row" colspan="6">กำลังโหลดประวัติ...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+</main>
+
+<script>
+const fileInput = document.getElementById("fileInput");
+const dropZone = document.getElementById("dropZone");
+const selectedFile = document.getElementById("selectedFile");
+const detectButton = document.getElementById("detectButton");
+const confidence = document.getElementById("confidence");
+const confidenceValue = document.getElementById("confidenceValue");
+const resultCanvas = document.getElementById("resultCanvas");
+const preview = document.getElementById("preview");
+const resultCount = document.getElementById("resultCount");
+const message = document.getElementById("message");
+const historyRows = document.getElementById("historyRows");
+let selectedImage = null;
+let currentObjectUrl = null;
+
+function setMessage(text, isError = false) {
+    message.textContent = text;
+    message.classList.toggle("error", isError);
+}
+
+function drawPreview(detections = []) {
+    if (!selectedImage) {
+        return;
+    }
+
+    resultCanvas.width = selectedImage.naturalWidth;
+    resultCanvas.height = selectedImage.naturalHeight;
+    const context = resultCanvas.getContext("2d");
+    context.drawImage(selectedImage, 0, 0);
+
+    const scale = Math.max(1, selectedImage.naturalWidth / 1000);
+    context.lineWidth = 3 * scale;
+    context.font = `${18 * scale}px Segoe UI, sans-serif`;
+    context.textBaseline = "top";
+
+    for (const detection of detections) {
+        const width = detection.x2 - detection.x1;
+        const height = detection.y2 - detection.y1;
+        const label = `Car ${detection.confidence.toFixed(2)}`;
+        const labelWidth = context.measureText(label).width + 12 * scale;
+        const labelHeight = 26 * scale;
+        const labelY = Math.max(0, detection.y1 - labelHeight);
+
+        context.strokeStyle = "#00c853";
+        context.fillStyle = "#00c853";
+        context.strokeRect(detection.x1, detection.y1, width, height);
+        context.fillRect(detection.x1, labelY, labelWidth, labelHeight);
+        context.fillStyle = "#111827";
+        context.fillText(label, detection.x1 + 6 * scale, labelY + 3 * scale);
+    }
+
+    preview.classList.add("has-image");
+}
+
+function loadSelectedFile(file) {
+    if (!file) {
+        return;
+    }
+    if (!file.type.startsWith("image/")) {
+        setMessage("กรุณาเลือกไฟล์รูปภาพ", true);
+        return;
+    }
+
+    if (currentObjectUrl) {
+        URL.revokeObjectURL(currentObjectUrl);
+    }
+    currentObjectUrl = URL.createObjectURL(file);
+    selectedFile.textContent = file.name;
+    detectButton.disabled = true;
+    resultCount.textContent = "รถที่พบ: -";
+    setMessage("");
+
+    const image = new Image();
+    image.onload = () => {
+        selectedImage = image;
+        drawPreview();
+        detectButton.disabled = false;
+    };
+    image.onerror = () => {
+        selectedImage = null;
+        preview.classList.remove("has-image");
+        setMessage("ไม่สามารถเปิดไฟล์รูปภาพนี้ได้", true);
+    };
+    image.src = currentObjectUrl;
+}
+
+async function loadHistory() {
+    historyRows.innerHTML = '<tr><td class="empty-row" colspan="6">กำลังโหลดประวัติ...</td></tr>';
+    try {
+        const response = await fetch("/api/history");
+        if (!response.ok) {
+            throw new Error(`โหลดประวัติไม่สำเร็จ (${response.status})`);
+        }
+        const data = await response.json();
+        const items = data.items || [];
+        historyRows.replaceChildren();
+
+        if (items.length === 0) {
+            historyRows.innerHTML = '<tr><td class="empty-row" colspan="6">ยังไม่มีประวัติการตรวจจับ</td></tr>';
+            return;
+        }
+
+        for (const item of items) {
+            const row = document.createElement("tr");
+            const confidenceText = (item.confidences || [])
+                .map((score) => Number(score).toFixed(2))
+                .join(", ") || "-";
+            for (const value of [item.time, item.channel, item.source, item.cars, confidenceText, item.status]) {
+                const cell = document.createElement("td");
+                cell.textContent = value ?? "";
+                row.appendChild(cell);
+            }
+            historyRows.appendChild(row);
+        }
+    } catch (error) {
+        historyRows.innerHTML = '<tr><td class="empty-row" colspan="6">โหลดประวัติไม่สำเร็จ</td></tr>';
+        setMessage(error.message, true);
+    }
+}
+
+fileInput.addEventListener("change", () => loadSelectedFile(fileInput.files[0]));
+
+confidence.addEventListener("input", () => {
+    confidenceValue.textContent = Number(confidence.value).toFixed(2);
+});
+
+for (const eventName of ["dragenter", "dragover"]) {
+    dropZone.addEventListener(eventName, (event) => {
+        event.preventDefault();
+        dropZone.classList.add("drag");
+    });
+}
+
+for (const eventName of ["dragleave", "drop"]) {
+    dropZone.addEventListener(eventName, (event) => {
+        event.preventDefault();
+        dropZone.classList.remove("drag");
+    });
+}
+
+dropZone.addEventListener("drop", (event) => {
+    const file = event.dataTransfer.files[0];
+    if (file) {
+        fileInput.files = event.dataTransfer.files;
+        loadSelectedFile(file);
+    }
+});
+
+detectButton.addEventListener("click", async () => {
+    const file = fileInput.files[0];
+    if (!file) {
+        return;
+    }
+
+    detectButton.disabled = true;
+    detectButton.textContent = "Detecting...";
+    setMessage("กำลังตรวจจับรถ...");
+    try {
+        const formData = new FormData();
+        formData.append("file", file);
+        const response = await fetch(`/api/detect/upload?conf=${confidence.value}`, {
+            method: "POST",
+            body: formData,
+        });
+        const result = await response.json();
+        if (!response.ok) {
+            throw new Error(result.detail || `ตรวจจับไม่สำเร็จ (${response.status})`);
+        }
+
+        drawPreview(result.detections || []);
+        resultCount.textContent = `รถที่พบ: ${result.carCount}`;
+        setMessage("ตรวจจับเสร็จแล้ว");
+        await loadHistory();
+    } catch (error) {
+        setMessage(error.message || "เกิดข้อผิดพลาดระหว่างตรวจจับ", true);
+    } finally {
+        detectButton.disabled = false;
+        detectButton.textContent = "Run Detection";
+    }
+});
+
+document.querySelectorAll(".tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach((item) => {
+            item.classList.toggle("active", item === tab);
+            item.setAttribute("aria-selected", item === tab ? "true" : "false");
+        });
+        document.querySelectorAll(".view").forEach((view) => {
+            view.classList.toggle("active", view.id === tab.dataset.view);
+        });
+        if (tab.dataset.view === "historyView") {
+            loadHistory();
+        }
+    });
+});
+
+document.getElementById("refreshHistory").addEventListener("click", loadHistory);
+</script>
+</body>
+</html>
