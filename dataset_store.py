@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+import sqlite3
+import unicodedata
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Generator, Sequence
+
+
+@dataclass(frozen=True)
+class NewImage:
+    filename: str
+    content: bytes
+    extension: str
+    content_type: str
+    width: int
+    height: int
+    source: str = "upload"
+
+
+class DuplicateClassError(ValueError):
+    pass
+
+
+class DatasetClassNotFoundError(LookupError):
+    pass
+
+
+class DatasetImagesNotFoundError(LookupError):
+    pass
+
+
+class ImageStorageCleanupError(RuntimeError):
+    pass
+
+
+class DatasetStore:
+    def __init__(self, database_path: Path, storage_directory: Path):
+        self.database_path = database_path
+        self.storage_directory = storage_directory
+
+    @contextmanager
+    def _connection(self) -> Generator[sqlite3.Connection, None, None]:
+        connection = sqlite3.connect(self.database_path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def initialize(self) -> None:
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self.storage_directory.mkdir(parents=True, exist_ok=True)
+        with self._connection() as connection:
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS images (
+                    id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    storage_name TEXT NOT NULL UNIQUE,
+                    content_type TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    source TEXT NOT NULL CHECK (source IN ('upload', 'feedback')),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS classes (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    name_key TEXT NOT NULL UNIQUE
+                );
+                CREATE TABLE IF NOT EXISTS image_labels (
+                    image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+                    class_id TEXT NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+                    PRIMARY KEY (image_id, class_id)
+                );
+                CREATE TABLE IF NOT EXISTS roboflow_uploads (
+                    image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+                    roboflow_image_id TEXT NOT NULL,
+                    uploaded_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_images_created
+                    ON images(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_image_labels_class
+                    ON image_labels(class_id, image_id);
+                """
+            )
+
+    def create_images(
+        self,
+        images: Sequence[NewImage],
+        class_id: str | None = None,
+    ) -> list[dict]:
+        rows = []
+        written_files: list[Path] = []
+        self.storage_directory.mkdir(parents=True, exist_ok=True)
+
+        try:
+            for image in images:
+                image_id = uuid.uuid4().hex
+                storage_name = f"{image_id}{image.extension}"
+                destination = self.storage_directory / storage_name
+                with destination.open("xb") as output:
+                    written_files.append(destination)
+                    output.write(image.content)
+                now = datetime.now().astimezone().isoformat(timespec="microseconds")
+                rows.append(
+                    {
+                        "id": image_id,
+                        "filename": image.filename,
+                        "storage_name": storage_name,
+                        "content_type": image.content_type,
+                        "width": image.width,
+                        "height": image.height,
+                        "source": image.source,
+                        "created_at": now,
+                    }
+                )
+
+            with self._connection() as connection:
+                class_name = None
+                if class_id is not None:
+                    class_row = connection.execute(
+                        "SELECT name FROM classes WHERE id = ?",
+                        (class_id,),
+                    ).fetchone()
+                    if class_row is None:
+                        raise DatasetClassNotFoundError("Class not found")
+                    class_name = class_row["name"]
+                connection.executemany(
+                    """
+                    INSERT INTO images (
+                        id, filename, storage_name, content_type, width, height,
+                        source, created_at, updated_at
+                    ) VALUES (
+                        :id, :filename, :storage_name, :content_type, :width, :height,
+                        :source, :created_at, NULL
+                    )
+                    """,
+                    rows,
+                )
+                if class_id is not None:
+                    connection.executemany(
+                        """
+                        INSERT INTO image_labels (image_id, class_id)
+                        VALUES (?, ?)
+                        """,
+                        [(row["id"], class_id) for row in rows],
+                    )
+        except Exception:
+            for path in written_files:
+                path.unlink(missing_ok=True)
+            raise
+
+        return [
+            {
+                "id": row["id"],
+                "filename": row["filename"],
+                "storage_name": row["storage_name"],
+                "content_type": row["content_type"],
+                "source": row["source"],
+                "status": "labeled" if class_id is not None else "unlabeled",
+                "labels": [class_name] if class_name is not None else [],
+                "width": row["width"],
+                "height": row["height"],
+                "updatedAt": None,
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def list_images(
+        self,
+        offset: int,
+        limit: int,
+        search: str,
+        status: str,
+        source: str,
+        class_id: str,
+    ) -> tuple[list[dict], int]:
+        clauses: list[str] = []
+        parameters: list[object] = []
+
+        if search:
+            escaped_search = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("i.filename LIKE ? ESCAPE '\\'")
+            parameters.append(f"%{escaped_search}%")
+        if status == "labeled":
+            clauses.append(
+                "EXISTS (SELECT 1 FROM image_labels il WHERE il.image_id = i.id)"
+            )
+        elif status == "unlabeled":
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM image_labels il WHERE il.image_id = i.id)"
+            )
+        if source:
+            clauses.append("i.source = ?")
+            parameters.append(source)
+        if class_id:
+            clauses.append(
+                """
+                EXISTS (
+                    SELECT 1 FROM image_labels il
+                    WHERE il.image_id = i.id AND il.class_id = ?
+                )
+                """
+            )
+            parameters.append(class_id)
+
+        where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connection() as connection:
+            total = connection.execute(
+                f"SELECT COUNT(*) FROM images i{where_clause}",
+                parameters,
+            ).fetchone()[0]
+            rows = connection.execute(
+                f"""
+                SELECT i.*
+                FROM images i
+                {where_clause}
+                ORDER BY i.created_at DESC, i.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*parameters, limit, offset],
+            ).fetchall()
+            labels_by_image = self._labels_for_images(
+                connection,
+                [row["id"] for row in rows],
+            )
+
+        items = []
+        for row in rows:
+            labels = labels_by_image.get(row["id"], [])
+            items.append(
+                {
+                    "id": row["id"],
+                    "filename": row["filename"],
+                    "storage_name": row["storage_name"],
+                    "content_type": row["content_type"],
+                    "source": row["source"],
+                    "status": "labeled" if labels else "unlabeled",
+                    "labels": labels,
+                    "width": row["width"],
+                    "height": row["height"],
+                    "updatedAt": row["updated_at"],
+                    "created_at": row["created_at"],
+                }
+            )
+        return items, total
+
+    def get_images(self, image_ids: Sequence[str]) -> list[dict]:
+        if not image_ids:
+            return []
+        placeholders = ",".join("?" for _ in image_ids)
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM images WHERE id IN ({placeholders})",
+                list(image_ids),
+            ).fetchall()
+            rows_by_id = {row["id"]: row for row in rows}
+            labels_by_image = self._labels_for_images(connection, list(rows_by_id))
+
+        images = []
+        for image_id in image_ids:
+            row = rows_by_id.get(image_id)
+            if row is not None:
+                images.append(
+                    {
+                        "id": row["id"],
+                        "filename": row["filename"],
+                        "storage_name": row["storage_name"],
+                        "content_type": row["content_type"],
+                        "source": row["source"],
+                        "labels": labels_by_image.get(image_id, []),
+                        "width": row["width"],
+                        "height": row["height"],
+                    }
+                )
+        return images
+
+    def get_image(self, image_id: str) -> dict | None:
+        images = self.get_images([image_id])
+        return images[0] if images else None
+
+    def delete_images(self, image_ids: Sequence[str]) -> list[str]:
+        staged_files: list[tuple[Path, Path]] = []
+        placeholders = ",".join("?" for _ in image_ids)
+
+        try:
+            with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                rows = connection.execute(
+                    f"SELECT id, storage_name FROM images WHERE id IN ({placeholders})",
+                    list(image_ids),
+                ).fetchall()
+                if len(rows) != len(image_ids):
+                    raise DatasetImagesNotFoundError(
+                        "One or more image IDs do not exist"
+                    )
+
+                for row in rows:
+                    image_path = self.image_path(row["storage_name"])
+                    if not image_path.is_file():
+                        continue
+                    staged_path = image_path.with_name(
+                        f".{image_path.name}.{uuid.uuid4().hex}.deleting"
+                    )
+                    image_path.replace(staged_path)
+                    staged_files.append((staged_path, image_path))
+
+                connection.execute(
+                    f"DELETE FROM images WHERE id IN ({placeholders})",
+                    list(image_ids),
+                )
+        except Exception:
+            for staged_path, image_path in reversed(staged_files):
+                if staged_path.exists():
+                    try:
+                        staged_path.replace(image_path)
+                    except OSError as exc:
+                        raise ImageStorageCleanupError(
+                            "Could not restore image storage after a failed deletion"
+                        ) from exc
+            raise
+
+        for staged_path, _ in staged_files:
+            try:
+                staged_path.unlink()
+            except OSError as exc:
+                raise ImageStorageCleanupError(
+                    "Gallery records were deleted, but stored files could not be removed"
+                ) from exc
+        return list(image_ids)
+
+    def image_path(self, storage_name: str) -> Path:
+        return self.storage_directory / storage_name
+
+    def list_classes(self) -> list[dict]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT id, name FROM classes ORDER BY name COLLATE NOCASE, id"
+            ).fetchall()
+        return [{"id": row["id"], "name": row["name"]} for row in rows]
+
+    @staticmethod
+    def _normalize_class_name(name: str) -> tuple[str, str]:
+        normalized = unicodedata.normalize("NFC", name.strip())
+        if (
+            not normalized
+            or len(normalized) > 64
+            or any(ord(character) < 32 for character in normalized)
+        ):
+            raise ValueError("Class name must be 1 to 64 printable characters")
+        return normalized, normalized.casefold()
+
+    def create_class(self, name: str) -> dict:
+        normalized, name_key = self._normalize_class_name(name)
+        class_id = uuid.uuid4().hex
+        try:
+            with self._connection() as connection:
+                connection.execute(
+                    "INSERT INTO classes (id, name, name_key) VALUES (?, ?, ?)",
+                    (class_id, normalized, name_key),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateClassError("Class name already exists") from exc
+        return {"id": class_id, "name": normalized}
+
+    def update_class(self, class_id: str, name: str) -> dict | None:
+        normalized, name_key = self._normalize_class_name(name)
+        try:
+            with self._connection() as connection:
+                cursor = connection.execute(
+                    "UPDATE classes SET name = ?, name_key = ? WHERE id = ?",
+                    (normalized, name_key, class_id),
+                )
+                if cursor.rowcount == 0:
+                    return None
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateClassError("Class name already exists") from exc
+        return {"id": class_id, "name": normalized}
+
+    def delete_class(self, class_id: str) -> bool:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            class_row = connection.execute(
+                "SELECT id FROM classes WHERE id = ?",
+                (class_id,),
+            ).fetchone()
+            if class_row is None:
+                return False
+
+            updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+            connection.execute(
+                """
+                UPDATE images
+                SET updated_at = ?
+                WHERE id IN (
+                    SELECT image_id FROM image_labels WHERE class_id = ?
+                )
+                """,
+                (updated_at, class_id),
+            )
+            connection.execute("DELETE FROM classes WHERE id = ?", (class_id,))
+        return True
+
+    def add_label(self, image_id: str, class_id: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO image_labels (image_id, class_id) VALUES (?, ?)",
+                (image_id, class_id),
+            )
+            connection.execute(
+                "UPDATE images SET updated_at = ? WHERE id = ?",
+                (datetime.now().astimezone().isoformat(timespec="seconds"), image_id),
+            )
+
+    def roboflow_uploads(self, image_ids: Sequence[str]) -> dict[str, str]:
+        if not image_ids:
+            return {}
+        placeholders = ",".join("?" for _ in image_ids)
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT image_id, roboflow_image_id
+                FROM roboflow_uploads
+                WHERE image_id IN ({placeholders})
+                """,
+                list(image_ids),
+            ).fetchall()
+        return {row["image_id"]: row["roboflow_image_id"] for row in rows}
+
+    def mark_roboflow_uploaded(self, image_id: str, roboflow_image_id: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO roboflow_uploads (
+                    image_id, roboflow_image_id, uploaded_at
+                ) VALUES (?, ?, ?)
+                """,
+                (
+                    image_id,
+                    roboflow_image_id,
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                ),
+            )
+
+    @staticmethod
+    def _labels_for_images(
+        connection: sqlite3.Connection,
+        image_ids: Sequence[str],
+    ) -> dict[str, list[str]]:
+        if not image_ids:
+            return {}
+        placeholders = ",".join("?" for _ in image_ids)
+        rows = connection.execute(
+            f"""
+            SELECT il.image_id, c.name
+            FROM image_labels il
+            JOIN classes c ON c.id = il.class_id
+            WHERE il.image_id IN ({placeholders})
+            ORDER BY c.name COLLATE NOCASE
+            """,
+            list(image_ids),
+        ).fetchall()
+        labels: dict[str, list[str]] = {}
+        for row in rows:
+            labels.setdefault(row["image_id"], []).append(row["name"])
+        return labels

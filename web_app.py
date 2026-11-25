@@ -1,23 +1,114 @@
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import logging
+import math
+import os
 from collections import deque
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel
 
-from fastapi import FastAPI, File, UploadFile, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 
 from detector import RTDETRDetector, Renderer
+from dataset_store import (
+    DatasetClassNotFoundError,
+    DatasetImagesNotFoundError,
+    DatasetStore,
+    DuplicateClassError,
+    ImageStorageCleanupError,
+    NewImage,
+)
+from roboflow_client import (
+    RoboflowClient,
+    RoboflowConfigurationError,
+    RoboflowSettings,
+    RoboflowUploadError,
+)
 
 BASE_DIR = Path(__file__).parent
 DEFAULT_MODEL = BASE_DIR / "models" / "rtdetr_model.pt"
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_DATASET_UPLOAD_COUNT = 50
+MAX_DATASET_BATCH_BYTES = 100 * 1024 * 1024
+MAX_DATASET_DELETE_COUNT = 100
+MAX_ROBOFLOW_IMAGE_COUNT = 50
+MAX_IMAGE_PIXELS = 40_000_000
+IMAGE_FORMATS = {
+    "JPEG": (".jpg", "image/jpeg"),
+    "PNG": (".png", "image/png"),
+    "WEBP": (".webp", "image/webp"),
+}
+DATA_DIRECTORY = Path(
+    os.getenv("DATA_DIRECTORY", str(BASE_DIR / "data"))
+).expanduser()
+DATABASE_PATH = Path(
+    os.getenv("DATASET_DB_PATH", str(DATA_DIRECTORY / "gallery.sqlite3"))
+).expanduser()
+STORAGE_DIRECTORY = Path(
+    os.getenv("DATASET_STORAGE_DIR", str(DATA_DIRECTORY / "images"))
+).expanduser()
+dataset_store = DatasetStore(DATABASE_PATH, STORAGE_DIRECTORY)
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
-    title="Car Detection Portal",
+    title="Car Detection API",
     version="1.0"
+)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(
+    request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    logger.debug("Request validation failed for %s", request.url.path)
+    details = "; ".join(str(error["msg"]) for error in exc.errors())
+    return JSONResponse(
+        status_code=422,
+        content={"detail": details or "Invalid request parameters"},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.error(
+        "Unhandled API error for %s",
+        request.url.path,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+    )
+
+
+frontend_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:5500,http://127.0.0.1:5500,http://localhost:5173,http://127.0.0.1:5173,http://localhost:5222,http://127.0.0.1:5222",
+    ).split(",")
+    if origin.strip()
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=frontend_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["*"],
 )
 
 detector = RTDETRDetector(
@@ -41,7 +132,7 @@ def add_history(
 
     history.appendleft(
         {
-            "time": datetime.now().strftime("%H:%M:%S"),
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
             "channel": channel,
             "source": source,
             "cars": cars,
@@ -59,29 +150,118 @@ def ensure_model_loaded() -> None:
     detector.load()
 
 
+def decode_supported_image(data: bytes) -> tuple[np.ndarray, str, str, int, int]:
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image_format = image.format
+            image_width, image_height = image.size
+            if image_format not in IMAGE_FORMATS:
+                raise HTTPException(
+                    status_code=415,
+                    detail="Only JPEG, PNG, and WebP images are supported",
+                )
+            if image_width * image_height > MAX_IMAGE_PIXELS:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Image dimensions are too large",
+                )
+            image.verify()
+    except HTTPException:
+        raise
+    except (
+        Image.DecompressionBombError,
+        OSError,
+        UnidentifiedImageError,
+        ValueError,
+    ) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file is not a valid supported image",
+        ) from exc
+
+    encoded = np.frombuffer(data, dtype=np.uint8)
+    try:
+        frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    except cv2.error as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file could not be decoded as an image",
+        ) from exc
+    if frame is None or frame.size == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file could not be decoded as an image",
+        )
+
+    extension, content_type = IMAGE_FORMATS[image_format]
+    return frame, extension, content_type, image_width, image_height
+
+
+def safe_original_filename(filename: str | None) -> str:
+    basename = (filename or "image").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    printable = "".join(character for character in basename if character.isprintable())
+    return printable[:255] or "image"
+
+
+def serialize_dataset_image(image: dict, request: Request) -> dict:
+    return {
+        "id": image["id"],
+        "filename": image["filename"],
+        "imageUrl": str(
+            request.url_for("get_dataset_image", image_id=image["id"])
+        ),
+        "source": image["source"],
+        "status": image["status"],
+        "labels": image["labels"],
+        "width": image["width"],
+        "height": image["height"],
+        "updatedAt": image["updatedAt"],
+    }
+
+
+class DatasetClassPayload(BaseModel):
+    name: str
+
+
+class RoboflowSessionPayload(BaseModel):
+    imageIds: list[str]
+
+
+class DeleteDatasetImagesPayload(BaseModel):
+    imageIds: list[str]
+
+
+def get_roboflow_client() -> RoboflowClient:
+    try:
+        settings = RoboflowSettings.from_environment()
+    except RoboflowConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return RoboflowClient(settings)
+
+
+def ensure_local_caller(request: Request) -> None:
+    client = request.client
+    try:
+        is_local = client is not None and ipaddress.ip_address(client.host).is_loopback
+    except ValueError:
+        is_local = False
+    if not is_local:
+        raise HTTPException(
+            status_code=403,
+            detail="Roboflow import is only available to local API clients",
+        )
+
+
 @app.on_event("startup")
 async def startup() -> None:
 
+    dataset_store.initialize()
     add_history(
         "System",
         "RT-DETR",
         0,
         "Ready",
         [],
-    )
-
-
-@app.get("/", response_class=HTMLResponse)
-async def index() -> HTMLResponse:
-
-    return HTMLResponse(
-        (
-            BASE_DIR /
-            "web" /
-            "index.html"
-        ).read_text(
-            encoding="utf-8"
-        )
     )
 
 
@@ -93,66 +273,288 @@ async def get_history() -> dict:
     }
 
 
+@app.get("/api/dataset/images")
+async def get_dataset_images(
+    request: Request,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=12, ge=1, le=100),
+    status: Literal["", "labeled", "unlabeled"] = "",
+    search: str = Query(default="", max_length=200),
+    source: Literal["", "upload", "feedback"] = "",
+    class_id: str = Query(default="", alias="classId", max_length=64),
+) -> dict:
+    images, total = dataset_store.list_images(
+        offset=offset,
+        limit=limit,
+        search=search,
+        status=status,
+        source=source,
+        class_id=class_id,
+    )
+    return {
+        "items": [
+            serialize_dataset_image(image, request)
+            for image in images
+        ],
+        "total": total,
+    }
+
+
+@app.get("/images/{image_id}", name="get_dataset_image")
+async def get_dataset_image(image_id: str) -> FileResponse:
+    image = dataset_store.get_image(image_id)
+    if image is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    image_path = dataset_store.image_path(image["storage_name"])
+    if not image_path.is_file():
+        logger.error("Stored dataset image is missing: %s", image_id)
+        raise HTTPException(status_code=500, detail="Stored image is unavailable")
+    return FileResponse(
+        image_path,
+        media_type=image["content_type"],
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.post("/api/dataset/images", status_code=201)
+async def upload_dataset_images(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    class_id: str | None = Form(
+        default=None,
+        alias="classId",
+        min_length=1,
+        max_length=64,
+    ),
+) -> dict:
+    if not files:
+        raise HTTPException(status_code=400, detail="At least one image is required")
+    if len(files) > MAX_DATASET_UPLOAD_COUNT:
+        raise HTTPException(
+            status_code=413,
+            detail=f"No more than {MAX_DATASET_UPLOAD_COUNT} images may be uploaded at once",
+        )
+
+    prepared_images = []
+    total_bytes = 0
+    for uploaded_file in files:
+        content = await uploaded_file.read(MAX_UPLOAD_BYTES + 1)
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Each image must be no larger than 20 MB",
+            )
+        total_bytes += len(content)
+        if total_bytes > MAX_DATASET_BATCH_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="The combined upload size must be no larger than 100 MB",
+            )
+        _, extension, content_type, width, height = decode_supported_image(content)
+        prepared_images.append(
+            NewImage(
+                filename=safe_original_filename(uploaded_file.filename),
+                content=content,
+                extension=extension,
+                content_type=content_type,
+                width=width,
+                height=height,
+                source="upload",
+            )
+        )
+
+    try:
+        saved_images = dataset_store.create_images(
+            prepared_images,
+            class_id=class_id,
+        )
+    except DatasetClassNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Class not found") from exc
+    except Exception as exc:
+        logger.exception("Could not save uploaded dataset images")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save uploaded images",
+        ) from exc
+
+    return {
+        "items": [
+            serialize_dataset_image(image, request)
+            for image in saved_images
+        ],
+        "total": len(saved_images),
+    }
+
+
+@app.delete("/api/dataset/images")
+async def delete_dataset_images(
+    payload: DeleteDatasetImagesPayload,
+    request: Request,
+) -> dict:
+    ensure_local_caller(request)
+    image_ids = payload.imageIds
+    if not image_ids:
+        raise HTTPException(status_code=422, detail="imageIds must not be empty")
+    if len(image_ids) > MAX_DATASET_DELETE_COUNT:
+        raise HTTPException(
+            status_code=413,
+            detail=f"No more than {MAX_DATASET_DELETE_COUNT} images may be deleted at once",
+        )
+    if any(not image_id.strip() or len(image_id) > 64 for image_id in image_ids):
+        raise HTTPException(status_code=422, detail="imageIds contains an invalid ID")
+    if len(set(image_ids)) != len(image_ids):
+        raise HTTPException(status_code=422, detail="imageIds must be unique")
+
+    try:
+        deleted_ids = dataset_store.delete_images(image_ids)
+    except DatasetImagesNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ImageStorageCleanupError as exc:
+        logger.exception("Dataset images were not fully removed from storage")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return {"deleted": deleted_ids, "count": len(deleted_ids)}
+
+
+@app.get("/api/dataset/classes")
+async def get_dataset_classes() -> dict:
+    return {"items": dataset_store.list_classes()}
+
+
+@app.post("/api/dataset/classes", status_code=201)
+async def create_dataset_class(payload: DatasetClassPayload) -> dict:
+    try:
+        return dataset_store.create_class(payload.name)
+    except DuplicateClassError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.put("/api/dataset/classes/{class_id}")
+async def update_dataset_class(
+    class_id: str,
+    payload: DatasetClassPayload,
+) -> dict:
+    try:
+        updated = dataset_store.update_class(class_id, payload.name)
+    except DuplicateClassError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Class not found")
+    return updated
+
+
+@app.delete("/api/dataset/classes/{class_id}")
+async def delete_dataset_class(class_id: str) -> dict:
+    if not dataset_store.delete_class(class_id):
+        raise HTTPException(status_code=404, detail="Class not found")
+    return {"deleted": class_id}
+
+
+@app.post("/api/dataset/roboflow/session")
+async def create_roboflow_session(
+    payload: RoboflowSessionPayload,
+    request: Request,
+) -> dict:
+    ensure_local_caller(request)
+    image_ids = payload.imageIds
+    if not image_ids:
+        raise HTTPException(status_code=422, detail="imageIds must not be empty")
+    if len(image_ids) > MAX_ROBOFLOW_IMAGE_COUNT:
+        raise HTTPException(
+            status_code=413,
+            detail=f"No more than {MAX_ROBOFLOW_IMAGE_COUNT} images may be imported at once",
+        )
+    if any(not image_id.strip() or len(image_id) > 64 for image_id in image_ids):
+        raise HTTPException(status_code=422, detail="imageIds contains an invalid ID")
+    if len(set(image_ids)) != len(image_ids):
+        raise HTTPException(status_code=422, detail="imageIds must be unique")
+
+    images = dataset_store.get_images(image_ids)
+    if len(images) != len(image_ids):
+        raise HTTPException(
+            status_code=404,
+            detail="One or more image IDs do not exist or are unavailable",
+        )
+
+    roboflow = get_roboflow_client()
+    already_uploaded = dataset_store.roboflow_uploads(image_ids)
+    for image in images:
+        if image["id"] in already_uploaded:
+            continue
+        image_path = dataset_store.image_path(image["storage_name"])
+        if not image_path.is_file():
+            logger.error("Stored dataset image is missing: %s", image["id"])
+            raise HTTPException(status_code=500, detail="Stored image is unavailable")
+        try:
+            roboflow_image_id = await asyncio.to_thread(
+                roboflow.upload_image,
+                image_path.read_bytes(),
+                image["storage_name"],
+                image["content_type"],
+            )
+        except RoboflowUploadError as exc:
+            logger.warning(
+                "Roboflow upload failed for gallery image %s: %s",
+                image["id"],
+                exc,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"Roboflow upload failed for image {image['id']}",
+            ) from exc
+        dataset_store.mark_roboflow_uploaded(image["id"], roboflow_image_id)
+
+    return {"url": roboflow.project_url}
+
+
 @app.post("/api/detect/upload")
 async def detect_upload(
     file: UploadFile = File(...),
-    conf: float = 0.5,
+    conf: float = Query(default=0.5),
 ) -> JSONResponse:
 
-    if conf < 0.05 or conf > 0.95:
+    if not math.isfinite(conf) or conf < 0.05 or conf > 0.95:
         raise HTTPException(
             status_code=400,
             detail="Confidence must be between 0.05 and 0.95",
         )
 
-    data = await file.read()
-
-    encoded = np.frombuffer(
-        data,
-        dtype=np.uint8
-    )
-
-    frame = cv2.imdecode(
-        encoded,
-        cv2.IMREAD_COLOR
-    )
-
-    if frame is None:
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(
-            status_code=400,
-            detail="Invalid image",
+            status_code=413,
+            detail="Image must be no larger than 20 MB",
         )
 
-    detector.conf_threshold = conf
+    frame, _, _, _, _ = decode_supported_image(data)
+    filename = safe_original_filename(file.filename)
 
     try:
-
         ensure_model_loaded()
-
-        detections = detector.detect_cars(
-            frame
-        )
-
+        detections = detector.detect_cars(frame, conf_threshold=conf)
     except Exception as exc:
-
         add_history(
-            "Upload",
-            file.filename or "image",
+            "upload",
+            filename,
             0,
-            f"Error: {exc}",
+            "ล้มเหลว",
             [],
         )
-
+        logger.exception("Image detection failed")
         raise HTTPException(
             status_code=500,
-            detail=str(exc),
-        )
+            detail="Image detection failed",
+        ) from exc
 
     add_history(
-        "Upload",
-        file.filename or "image",
+        "upload",
+        filename,
         len(detections),
-        "Completed",
+        "สำเร็จ",
         [
             round(item.confidence, 3)
             for item in detections

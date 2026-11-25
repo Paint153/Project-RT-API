@@ -79,12 +79,13 @@ class RTDETRDetector:
     def detect_cars(
         self,
         frame: np.ndarray,
+        conf_threshold: float | None = None,
     ) -> list[Detection]:
 
         results = self._model.predict(
             frame,
             classes=[CAR_CLASS_ID],
-            conf=self.conf_threshold,
+            conf=self.conf_threshold if conf_threshold is None else conf_threshold,
             imgsz=self.imgsz,
             verbose=False,
         )
