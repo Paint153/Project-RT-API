@@ -30,12 +30,16 @@ The API documentation is at `http://127.0.0.1:8000/docs`.
 The separate static frontend is in `frontend/`. Run it in another terminal:
 
 ```powershell
-python -m http.server 5500 --directory frontend
+python -m http.server 5500 --bind 127.0.0.1 --directory frontend
 ```
 
 Open `http://127.0.0.1:5500`. The frontend calls the API at
 `http://127.0.0.1:8000`. For another frontend origin, set the comma-separated
 `FRONTEND_ORIGINS` environment variable before starting the API.
+
+The Dataset Gallery page lists classes and their labeled images from the local
+database. It also supports adding, renaming, and deleting classes, and uploading
+images with an optional class assignment.
 
 Uploads accept JPEG, PNG, and WebP image content up to 20 MB. The `conf`
 threshold must be between `0.05` and `0.95`.
