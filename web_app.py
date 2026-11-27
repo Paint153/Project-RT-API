@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import math
 import os
+import uuid
 from collections import deque
 from datetime import datetime
 from io import BytesIO
@@ -14,7 +15,7 @@ from typing import Literal
 import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,6 +28,9 @@ from dataset_store import (
     DatasetImagesNotFoundError,
     DatasetStore,
     DuplicateClassError,
+    InspectionNotFoundError,
+    InvalidInspectionTransitionError,
+    InvalidInspectionUpdateError,
     ImageStorageCleanupError,
     NewImage,
 )
@@ -107,7 +111,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=frontend_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -128,18 +132,48 @@ def add_history(
     cars: int,
     status: str,
     confidences: list[float],
+    *,
+    inspection_id: str | None = None,
+    inspection_status: str | None = None,
+    review_outcome: str | None = None,
+    record_time: str | None = None,
+    persist: bool = True,
 ) -> None:
+    if inspection_status is None:
+        inspection_status = {
+            "Ready": "pending",
+            "สำเร็จ": "completed",
+            "ล้มเหลว": "failed",
+        }.get(status)
+    item_id = inspection_id or uuid.uuid4().hex
+    item_time = record_time or datetime.now().astimezone().isoformat(
+        timespec="seconds"
+    )
 
     history.appendleft(
         {
-            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "id": item_id,
+            "time": item_time,
             "channel": channel,
             "source": source,
             "cars": cars,
             "confidences": confidences,
             "status": status,
+            "inspectionStatus": inspection_status,
+            "reviewOutcome": review_outcome,
         }
     )
+    if persist and channel != "System":
+        dataset_store.create_inspection(
+            inspection_id=item_id,
+            time=item_time,
+            channel=channel,
+            source=source,
+            cars=cars,
+            confidences=confidences,
+            legacy_status=status,
+            status=inspection_status,
+        )
 
 
 def ensure_model_loaded() -> None:
@@ -148,7 +182,6 @@ def ensure_model_loaded() -> None:
         return
 
     detector.load()
-
 
 def decode_supported_image(data: bytes) -> tuple[np.ndarray, str, str, int, int]:
     try:
@@ -231,6 +264,15 @@ class DeleteDatasetImagesPayload(BaseModel):
     imageIds: list[str]
 
 
+class InspectionUpdatePayload(BaseModel):
+    status: Literal["pending", "processing", "completed", "failed"] | None = None
+    review_outcome: Literal[
+        "no_observations",
+        "observations_found",
+        "needs_more_information",
+    ] | None = Field(default=None, alias="reviewOutcome")
+
+
 def get_roboflow_client() -> RoboflowClient:
     try:
         settings = RoboflowSettings.from_environment()
@@ -270,6 +312,46 @@ async def get_history() -> dict:
 
     return {
         "items": list(history)
+    }
+
+
+@app.get("/api/dashboard/summary")
+async def get_dashboard_summary(
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict:
+    return dataset_store.get_dashboard_summary(limit=limit)
+
+
+@app.patch("/api/history/{inspection_id}")
+async def update_inspection(
+    inspection_id: str,
+    payload: InspectionUpdatePayload,
+) -> dict:
+    changes = payload.dict(exclude_unset=True)
+    try:
+        updated = dataset_store.update_inspection(
+            inspection_id,
+            status=changes.get("status"),
+            review_outcome=changes.get("review_outcome"),
+            update_status="status" in changes,
+            update_review_outcome="review_outcome" in changes,
+        )
+    except InspectionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidInspectionTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except InvalidInspectionUpdateError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    for item in history:
+        if item["id"] == inspection_id:
+            item["inspectionStatus"] = updated["status"]
+            item["reviewOutcome"] = updated["review_outcome"]
+            break
+    return {
+        "id": updated["id"],
+        "status": updated["status"],
+        "reviewOutcome": updated["review_outcome"],
     }
 
 
@@ -532,17 +614,42 @@ async def detect_upload(
 
     frame, _, _, _, _ = decode_supported_image(data)
     filename = safe_original_filename(file.filename)
+    inspection_id = uuid.uuid4().hex
+    pending_record = dataset_store.create_inspection(
+        inspection_id=inspection_id,
+        time=datetime.now().astimezone().isoformat(timespec="seconds"),
+        channel="upload",
+        source=filename,
+        cars=0,
+        confidences=[],
+        legacy_status="",
+        status="pending",
+    )
+    dataset_store.update_inspection(
+        inspection_id,
+        status="processing",
+        update_status=True,
+    )
 
     try:
         ensure_model_loaded()
         detections = detector.detect_cars(frame, conf_threshold=conf)
     except Exception as exc:
+        dataset_store.update_inspection(
+            inspection_id,
+            status="failed",
+            update_status=True,
+        )
         add_history(
             "upload",
             filename,
             0,
             "ล้มเหลว",
             [],
+            inspection_id=inspection_id,
+            inspection_status="failed",
+            record_time=pending_record["time"],
+            persist=False,
         )
         logger.exception("Image detection failed")
         raise HTTPException(
@@ -550,15 +657,22 @@ async def detect_upload(
             detail="Image detection failed",
         ) from exc
 
+    confidence_values = [round(item.confidence, 3) for item in detections]
+    dataset_store.complete_inspection(
+        inspection_id,
+        cars=len(detections),
+        confidences=confidence_values,
+    )
     add_history(
         "upload",
         filename,
         len(detections),
         "สำเร็จ",
-        [
-            round(item.confidence, 3)
-            for item in detections
-        ],
+        confidence_values,
+        inspection_id=inspection_id,
+        inspection_status="completed",
+        record_time=pending_record["time"],
+        persist=False,
     )
 
     return JSONResponse(

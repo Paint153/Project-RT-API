@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import unicodedata
 import uuid
@@ -8,6 +9,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Generator, Sequence
+
+
+INSPECTION_STATUSES = frozenset(
+    {"pending", "processing", "completed", "failed"}
+)
+REVIEW_OUTCOMES = frozenset(
+    {"no_observations", "observations_found", "needs_more_information"}
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +43,18 @@ class DatasetImagesNotFoundError(LookupError):
 
 
 class ImageStorageCleanupError(RuntimeError):
+    pass
+
+
+class InspectionNotFoundError(LookupError):
+    pass
+
+
+class InvalidInspectionUpdateError(ValueError):
+    pass
+
+
+class InvalidInspectionTransitionError(InvalidInspectionUpdateError):
     pass
 
 
@@ -91,6 +112,264 @@ class DatasetStore:
                     ON image_labels(class_id, image_id);
                 """
             )
+            schema_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inspection_history (
+                    id TEXT PRIMARY KEY,
+                    time TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    cars INTEGER NOT NULL CHECK (cars >= 0),
+                    confidences TEXT NOT NULL,
+                    legacy_status TEXT NOT NULL,
+                    status TEXT CHECK (
+                        status IS NULL OR status IN (
+                            'pending', 'processing', 'completed', 'failed'
+                        )
+                    ),
+                    review_outcome TEXT CHECK (
+                        review_outcome IS NULL OR review_outcome IN (
+                            'no_observations',
+                            'observations_found',
+                            'needs_more_information'
+                        )
+                    ),
+                    CHECK (
+                        review_outcome IS NULL OR status = 'completed'
+                    )
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_inspection_history_time
+                ON inspection_history(time DESC, id DESC)
+                """
+            )
+            if schema_version < 1:
+                connection.execute("PRAGMA user_version = 1")
+
+    def create_inspection(
+        self,
+        *,
+        inspection_id: str,
+        time: str,
+        channel: str,
+        source: str,
+        cars: int,
+        confidences: Sequence[float],
+        legacy_status: str,
+        status: str | None,
+    ) -> dict:
+        if status is not None and status not in INSPECTION_STATUSES:
+            raise InvalidInspectionUpdateError("Invalid inspection status")
+        if cars < 0:
+            raise ValueError("Vehicle count must not be negative")
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO inspection_history (
+                    id, time, channel, source, cars, confidences,
+                    legacy_status, status, review_outcome
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    inspection_id,
+                    time,
+                    channel,
+                    source,
+                    cars,
+                    json.dumps(list(confidences)),
+                    legacy_status,
+                    status,
+                ),
+            )
+        return {
+            "id": inspection_id,
+            "time": time,
+            "channel": channel,
+            "source": source,
+            "cars": cars,
+            "confidences": list(confidences),
+            "legacy_status": legacy_status,
+            "status": status,
+            "review_outcome": None,
+        }
+
+    def update_inspection(
+        self,
+        inspection_id: str,
+        *,
+        status: str | None = None,
+        review_outcome: str | None = None,
+        update_status: bool = False,
+        update_review_outcome: bool = False,
+    ) -> dict:
+        if status is not None and status not in INSPECTION_STATUSES:
+            raise InvalidInspectionUpdateError("Invalid inspection status")
+        if review_outcome is not None and review_outcome not in REVIEW_OUTCOMES:
+            raise InvalidInspectionUpdateError("Invalid review outcome")
+        if not update_status and not update_review_outcome:
+            raise InvalidInspectionUpdateError("At least one field must be provided")
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM inspection_history WHERE id = ?",
+                (inspection_id,),
+            ).fetchone()
+            if row is None:
+                raise InspectionNotFoundError("Inspection not found")
+
+            current_status = row["status"]
+            if current_status is None and row["legacy_status"] == "Ready":
+                current_status = "pending"
+            target_status = status if update_status else current_status
+
+            if update_status:
+                if status is None:
+                    raise InvalidInspectionUpdateError("Status must not be null")
+                if current_status is None:
+                    if status != "pending":
+                        raise InvalidInspectionTransitionError(
+                            "Unknown inspection status can only be set to pending"
+                        )
+                elif status != current_status:
+                    allowed_next = {
+                        "pending": {"processing", "failed"},
+                        "processing": {"completed", "failed"},
+                        "completed": set(),
+                        "failed": set(),
+                    }
+                    if status not in allowed_next[current_status]:
+                        raise InvalidInspectionTransitionError(
+                            f"Cannot change status from {current_status} to {status}"
+                        )
+
+            if update_review_outcome:
+                if review_outcome is None:
+                    raise InvalidInspectionUpdateError(
+                        "Review outcome must not be null"
+                    )
+                if target_status != "completed":
+                    raise InvalidInspectionTransitionError(
+                        "Review outcome can only be set for completed inspections"
+                    )
+
+            assignments = []
+            values: list[object] = []
+            if update_status:
+                assignments.append("status = ?")
+                values.append(status)
+            if update_review_outcome:
+                assignments.append("review_outcome = ?")
+                values.append(review_outcome)
+            values.append(inspection_id)
+            connection.execute(
+                f"UPDATE inspection_history SET {', '.join(assignments)} WHERE id = ?",
+                values,
+            )
+
+            updated = connection.execute(
+                "SELECT * FROM inspection_history WHERE id = ?",
+                (inspection_id,),
+            ).fetchone()
+        return dict(updated)
+
+    def complete_inspection(
+        self,
+        inspection_id: str,
+        *,
+        cars: int,
+        confidences: Sequence[float],
+    ) -> None:
+        if cars < 0:
+            raise ValueError("Vehicle count must not be negative")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status FROM inspection_history WHERE id = ?",
+                (inspection_id,),
+            ).fetchone()
+            if row is None:
+                raise InspectionNotFoundError("Inspection not found")
+            if row["status"] != "processing":
+                raise InvalidInspectionUpdateError(
+                    "Only processing inspections can be completed"
+                )
+            connection.execute(
+                """
+                UPDATE inspection_history
+                SET status = 'completed', cars = ?, confidences = ?
+                WHERE id = ?
+                """,
+                (cars, json.dumps(list(confidences)), inspection_id),
+            )
+
+    def get_dashboard_summary(self, limit: int = 20) -> dict:
+        with self._connection() as connection:
+            totals = connection.execute(
+                """
+                SELECT
+                    COALESCE(SUM(cars), 0) AS total_vehicles,
+                    SUM(CASE WHEN
+                        COALESCE(status, CASE WHEN legacy_status = 'Ready'
+                            THEN 'pending' END) = 'pending'
+                        THEN 1 ELSE 0 END) AS pending_count,
+                    SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END)
+                        AS processing_count,
+                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END)
+                        AS completed_count,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)
+                        AS failed_count,
+                    SUM(CASE WHEN status = 'completed'
+                        AND review_outcome = 'no_observations'
+                        THEN 1 ELSE 0 END) AS no_observations_count,
+                    SUM(CASE WHEN status = 'completed'
+                        AND review_outcome = 'observations_found'
+                        THEN 1 ELSE 0 END) AS observations_found_count,
+                    SUM(CASE WHEN status = 'completed'
+                        AND review_outcome = 'needs_more_information'
+                        THEN 1 ELSE 0 END) AS needs_more_information_count
+                FROM inspection_history
+                """
+            ).fetchone()
+            rows = connection.execute(
+                """
+                SELECT id, time, source, cars, review_outcome
+                FROM inspection_history
+                WHERE status = 'completed'
+                ORDER BY time DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+        return {
+            "totalVehiclesSubmitted": totals["total_vehicles"] or 0,
+            "pendingCount": totals["pending_count"] or 0,
+            "processingCount": totals["processing_count"] or 0,
+            "completedCount": totals["completed_count"] or 0,
+            "failedCount": totals["failed_count"] or 0,
+            "reviewOutcomeCounts": {
+                "noObservations": totals["no_observations_count"] or 0,
+                "observationsFound": totals["observations_found_count"] or 0,
+                "needsMoreInformation": (
+                    totals["needs_more_information_count"] or 0
+                ),
+            },
+            "completedItems": [
+                {
+                    "id": row["id"],
+                    "time": row["time"],
+                    "source": row["source"],
+                    "vehicleCount": row["cars"],
+                    "reviewOutcome": row["review_outcome"],
+                }
+                for row in rows
+            ],
+        }
 
     def create_images(
         self,

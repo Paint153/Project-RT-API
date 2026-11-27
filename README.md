@@ -83,6 +83,65 @@ The returned images include the class in `labels` and have `status` set to
 the uploaded images. Omitting `classId` keeps the existing unlabeled upload
 behavior.
 
+## Vehicle inspection dashboard API
+
+`GET /api/dashboard/summary?limit=20` returns counts and the newest completed
+inspection records. `limit` is optional and must be between 1 and 100. The
+response contract is:
+
+```json
+{
+  "totalVehiclesSubmitted": 2,
+  "pendingCount": 0,
+  "processingCount": 0,
+  "completedCount": 1,
+  "failedCount": 0,
+  "reviewOutcomeCounts": {
+    "noObservations": 0,
+    "observationsFound": 0,
+    "needsMoreInformation": 0
+  },
+  "completedItems": [
+    {
+      "id": "inspection-id",
+      "time": "2026-11-27T10:00:00+07:00",
+      "source": "car.png",
+      "vehicleCount": 2,
+      "reviewOutcome": null
+    }
+  ]
+}
+```
+
+Inspection statuses are `pending`, `processing`, `completed`, and `failed`.
+Legacy `Ready` entries count as pending; records without evidence of a status
+remain unknown. `totalVehiclesSubmitted` sums the recorded vehicle detections,
+not the number of submitted image/history rows. Completed detections have a
+null `reviewOutcome` until a reviewer records one; detections do not determine
+the outcome.
+
+Use `PATCH /api/history/{id}` to record a status or review result. Allowed
+review outcomes are `no_observations`, `observations_found`, and
+`needs_more_information`. Status changes follow `pending → processing →
+completed` or `failed`; pending and processing inspections may also fail.
+Review outcomes can only be recorded for completed inspections. For example:
+
+```http
+PATCH /api/history/inspection-id
+Content-Type: application/json
+
+{"reviewOutcome":"no_observations"}
+```
+
+`GET /api/history` keeps its existing fields and legacy `status` values, with
+additive `id`, `inspectionStatus`, and `reviewOutcome` fields. The normalized
+workflow state is exposed as `inspectionStatus` so existing consumers of
+`status` retain their previous behavior.
+
+There is no `frontend/` directory in this workspace, so the Dashboard UI must
+call `GET /api/dashboard/summary` and render the response above. It should treat
+`reviewOutcome: null` as unknown/not yet reviewed, not as a negative result.
+
 To delete images from the local Gallery, the frontend can send:
 
 ```http
