@@ -543,6 +543,21 @@ class DatasetApiTests(unittest.TestCase):
                 }
             ],
         )
+        connection = sqlite3.connect(database_path)
+        try:
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                5,
+            )
+            self.assertIn(
+                "deleted_at",
+                {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(images)")
+                },
+            )
+        finally:
+            connection.close()
 
     def test_class_delete_removes_labels_and_updates_images(self) -> None:
         images = self.upload_batch()

@@ -138,6 +138,123 @@ additive `id`, `inspectionStatus`, and `reviewOutcome` fields. The normalized
 workflow state is exposed as `inspectionStatus` so existing consumers of
 `status` retain their previous behavior.
 
+## Detection result and feedback review
+
+`POST /api/detect/upload` keeps its existing `carCount` and pixel-coordinate
+`detections` fields, and adds a persistent `detectionId`, `image`, `reviewStatus`,
+and normalized `objects`. Each object has a stable ID, model class ID/name,
+optional matching Dataset `classId`, confidence, normalized bounding box, and
+review status. The uploaded image is stored through the existing Dataset image
+storage and served from its `imageUrl`.
+
+Read the complete result with `GET /api/detections/{detectionId}`. Submit
+per-object decisions with `PUT /api/detections/{detectionId}/review`:
+
+```json
+{
+  "objects": [
+    {"id": "object-id", "status": "accepted"},
+    {
+      "id": "another-object-id",
+      "status": "corrected",
+      "classId": "dataset-class-id",
+      "x": 0.1,
+      "y": 0.2,
+      "width": 0.3,
+      "height": 0.4
+    }
+  ]
+}
+```
+
+The review request updates only the listed objects; omitted objects keep their
+current state, and omitted fields on a listed object retain their current
+values. Review statuses are `pending`, `accepted`, `rejected`, and
+`corrected`. A changed class or box is recorded as `corrected`. Overall result
+status remains `pending` while any object is pending, becomes `corrected` if a
+completed review contains a correction, and otherwise becomes `approved`.
+Updates are transactional and return `reviewedAt`; invalid status/boxes return
+`422`, and unknown detection/object/class IDs return `404`. Bounding-box values
+are normalized to the original image dimensions. Class IDs must reference
+existing Dataset classes. If a model class name does not exactly match a
+Dataset class name, provide `classId` when accepting/correcting that object
+before export.
+
+Export a fully reviewed result with
+`POST /api/detections/{detectionId}/export-feedback`. Only accepted and
+corrected objects become Dataset labels and annotations; rejected objects stay
+in the detection review history. Export changes the existing image record's
+source to `feedback` and replaces its annotation set in one transaction.
+Repeating the export reuses the same image and stable object/annotation IDs.
+Exporting while objects remain pending returns `409`. Images linked to detection
+history can be deleted from the Dataset with `DELETE /api/dataset/images`.
+Deletion preserves the detection, object bounding boxes, and review decisions,
+but removes the original image file. The image is tombstoned in SQLite and is
+excluded from Dataset listings, class annotation counts, and Roboflow imports.
+`GET /api/history` keeps the record and adds `imageDeleted: true` with
+`thumbnailUrl: null`. `GET /api/detections/{detectionId}` remains `200` and
+returns the original `objects`/`detections` and review fields, with
+`imageDeleted: true` at the response and `image` levels and `imageUrl: null`.
+Web clients should use `imageDeleted` to show “รูปถูกลบออกจากระบบไปแล้ว”
+instead of trying to display an image.
+
+`POST /api/detections/{detectionId}/export-feedback` returns `409` with
+`{"detail":"Cannot export feedback because the source image has been deleted"}`
+when its source image has been deleted. This prevents a deleted image from
+being reintroduced into the Dataset. Repeating the image deletion is
+idempotent and keeps the original deletion timestamp.
+
+`GET /api/history` now reads persistent inspection records and retains its
+legacy fields. Detection-backed entries add `detectionId`, `reviewStatus`,
+`imageId`, and `imageUrl`; use the detail endpoint for object-level review
+information. No reviewer identity is recorded because the API has no user or
+authentication model.
+
+### Detection history and monitoring
+
+`GET /api/history` retains the legacy `time`, `channel`, `source`, `cars`,
+`confidences`, `status`, `inspectionStatus`, and `reviewOutcome` values. It now
+also returns `total` and accepts `search`, `status`, `source`, `offset`, and
+`limit` query parameters. Search matches the file/source name or channel
+(including camera/stream names); `status` filters the separate review status
+(`pending`, `approved`, or `corrected`); `source` filters `image`, `video`, or
+`rtsp`. Pagination defaults to `offset=0&limit=300` (maximum limit 300), and
+`total` is computed after applying the filters.
+
+Detection-backed history rows add `detectionId`, `thumbnailUrl`, `fileName`,
+`sourceType`, `createdAt`, `detectedClasses`, `avgConfidence`, and
+`reviewStatus`. `imageDeleted` is false for an available image and true after
+its file is removed; deleted images have a null `thumbnailUrl` and `imageUrl`.
+The legacy `source` field continues to contain its original
+value (normally the uploaded filename); use `sourceType` for the normalized
+media category. Thumbnail URLs use the existing Dataset image route and are
+available to Web clients under the configured CORS policy. `detectedClasses`
+and `avgConfidence` are calculated from the persisted detection objects;
+confidence remains in the `0–1` range and is `null` when the result has no
+objects.
+
+`GET /api/detections/{detectionId}` remains the View Result endpoint. In
+addition to its existing fields, it returns `createdAt`, `imageUrl`,
+`modelName`, `modelVersion`, and a `detections` alias for `objects`. Each
+detection includes both `status` and `reviewStatus`. `modelVersion` is `null`
+because the current application has no model-version registry or per-result
+version metadata.
+
+`GET /api/monitoring/summary` reports all-time aggregates over persisted image
+detection objects, including every review status. `totalDetectedObjects` is
+the number of stored objects, and `avgConfidence` is the object-weighted mean
+confidence (or `null` when no objects exist). This project has no RTSP camera
+registry, stream ingestion endpoint, or FPS telemetry: `onlineCameras`,
+`totalCameras`, and `avgFps` are `null`, with `cameraMetricsStatus` and
+`fpsStatus` set to `unavailable`. `detectionMetricsStatus` is `no_data` until
+an image detection exists, then `available`. The summary does not fabricate
+camera counts or FPS.
+
+SQLite startup migration version 4 adds `detection_results` and
+`detection_objects`; migration version 5 adds nullable `images.deleted_at` for
+image tombstones. Existing detection results, objects, and review data remain
+in place when an image is deleted.
+
 There is no `frontend/` directory in this workspace, so the Dashboard UI must
 call `GET /api/dashboard/summary` and render the response above. It should treat
 `reviewOutcome: null` as unknown/not yet reviewed, not as a negative result.
@@ -191,7 +308,8 @@ all annotations from the image. Replacements are atomic; invalid boxes,
 unknown images, and unknown classes return `422`, `404`, and `404`,
 respectively, in the existing `{"detail":"..."}` error format. Annotations
 are stored in the `annotations` SQLite table and are deleted automatically
-when their image or class is deleted.
+when their class is deleted. Deleting an image removes it from the Dataset
+without deleting its stored history.
 
 To delete images from the local Gallery, the frontend can send:
 
@@ -204,8 +322,9 @@ Content-Type: application/json
 
 On success, the API returns `{"deleted":[...],"count":2}`. The frontend should
 remove those cards or reload the Gallery after a successful response, and keep
-them visible if the API returns an error. This deletes Gallery metadata, labels,
-and local image files; it does not delete images from Roboflow. The endpoint is
+them visible if the API returns an error. This tombstones the selected images
+and removes their local image files without deleting linked detection history
+or review data; it does not delete images from Roboflow. The endpoint is
 restricted to loopback callers.
 
 ## Dataset classes

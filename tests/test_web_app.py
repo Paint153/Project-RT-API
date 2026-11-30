@@ -27,13 +27,14 @@ class WebAppTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_directory = tempfile.TemporaryDirectory()
         temporary_root = Path(self.temp_directory.name)
+        self.store = DatasetStore(
+            temporary_root / "gallery.sqlite3",
+            temporary_root / "images",
+        )
         self.store_patch = patch.object(
             web_app,
             "dataset_store",
-            DatasetStore(
-                temporary_root / "gallery.sqlite3",
-                temporary_root / "images",
-            ),
+            self.store,
         )
         self.store_patch.start()
         self.client_context = TestClient(web_app.app)
@@ -65,8 +66,9 @@ class WebAppTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+        body = response.json()
         self.assertEqual(
-            response.json(),
+            {key: body[key] for key in ("carCount", "detections")},
             {
                 "carCount": 2,
                 "detections": [
@@ -87,6 +89,21 @@ class WebAppTests(unittest.TestCase):
                 ],
             },
         )
+        self.assertTrue(body["detectionId"])
+        self.assertEqual(body["reviewStatus"], "pending")
+        self.assertEqual(body["image"]["width"], 32)
+        self.assertEqual(body["image"]["height"], 24)
+        self.assertEqual(len(body["objects"]), 2)
+        self.assertEqual(body["objects"][0]["className"], "car")
+        self.assertEqual(body["objects"][0]["modelClassId"], 2)
+        self.assertEqual(
+            body["objects"][0]["x"],
+            1 / 32,
+        )
+        self.assertEqual(
+            body["objects"][0]["width"],
+            19 / 32,
+        )
         self.detector.detect_cars.assert_called_once()
         self.assertEqual(
             self.detector.detect_cars.call_args.kwargs["conf_threshold"],
@@ -96,6 +113,13 @@ class WebAppTests(unittest.TestCase):
         history_response = self.client.get("/api/history")
         self.assertEqual(history_response.status_code, 200)
         item = history_response.json()["items"][0]
+        self.assertEqual(item["detectionId"], body["detectionId"])
+        self.assertEqual(item["reviewStatus"], "pending")
+        self.assertEqual(item["sourceType"], "image")
+        self.assertEqual(item["fileName"], "car.jpg")
+        self.assertEqual(item["detectedClasses"], ["car"])
+        self.assertAlmostEqual(item["avgConfidence"], 0.88)
+        self.assertEqual(item["thumbnailUrl"], item["imageUrl"])
         self.assertEqual(item["inspectionStatus"], "completed")
         self.assertIsNone(item["reviewOutcome"])
         self.assertEqual(
@@ -109,6 +133,354 @@ class WebAppTests(unittest.TestCase):
             },
         )
         self.assertIsNotNone(datetime.fromisoformat(item["time"]).tzinfo)
+
+        web_app.history.clear()
+        persisted_history = self.client.get("/api/history").json()["items"]
+        self.assertEqual(persisted_history[0]["id"], body["detectionId"])
+        result = self.client.get(
+            f"/api/detections/{body['detectionId']}"
+        )
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["objects"], body["objects"])
+        self.assertEqual(result.json()["detections"], body["objects"])
+        self.assertEqual(result.json()["modelName"], "RT-DETR")
+        self.assertIsNone(result.json()["modelVersion"])
+        self.assertEqual(result.json()["createdAt"], item["time"])
+        self.assertEqual(
+            result.json()["imageUrl"],
+            result.json()["image"]["imageUrl"],
+        )
+        self.assertIn(body["image"]["id"], result.json()["imageUrl"])
+        self.assertEqual(
+            result.json()["detections"][0]["reviewStatus"],
+            "pending",
+        )
+
+    def test_detection_review_and_feedback_export_are_persistent_and_idempotent(self) -> None:
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "car"},
+        ).json()
+        detected = self.client.post(
+            "/api/detect/upload",
+            files={"file": ("review.png", image_bytes(), "image/png")},
+        ).json()
+        detection_id = detected["detectionId"]
+        first, second = detected["objects"]
+
+        pending = self.client.get(
+            f"/api/detections/{detection_id}"
+        )
+        self.assertEqual(pending.status_code, 200)
+        self.assertEqual(pending.json()["status"], "pending")
+        self.assertEqual(
+            [item["status"] for item in pending.json()["objects"]],
+            ["pending", "pending"],
+        )
+
+        export_before_review = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+        self.assertEqual(export_before_review.status_code, 409)
+
+        partial_review = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={"objects": [{"id": first["id"], "status": "accepted"}]},
+        )
+        self.assertEqual(partial_review.status_code, 200)
+        self.assertEqual(partial_review.json()["status"], "pending")
+        self.assertEqual(
+            partial_review.json()["objects"][0]["classId"],
+            dataset_class["id"],
+        )
+
+        complete_review = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={"objects": [{"id": second["id"], "status": "rejected"}]},
+        )
+        self.assertEqual(complete_review.status_code, 200)
+        self.assertEqual(complete_review.json()["status"], "approved")
+        self.assertIsNotNone(complete_review.json()["reviewedAt"])
+        self.assertEqual(
+            [item["status"] for item in complete_review.json()["objects"]],
+            ["accepted", "rejected"],
+        )
+
+        history_item = next(
+            item
+            for item in self.client.get("/api/history").json()["items"]
+            if item["id"] == detection_id
+        )
+        self.assertEqual(history_item["reviewStatus"], "approved")
+
+        exported = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertEqual(exported.json()["source"], "feedback")
+        self.assertEqual(exported.json()["imageId"], detected["image"]["id"])
+        self.assertEqual(
+            exported.json()["annotations"],
+            [
+                {
+                    "id": first["id"],
+                    "classId": dataset_class["id"],
+                    "x": first["x"],
+                    "y": first["y"],
+                    "width": first["width"],
+                    "height": first["height"],
+                }
+            ],
+        )
+
+        repeated_export = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+        self.assertEqual(repeated_export.status_code, 200)
+        self.assertEqual(repeated_export.json()["imageId"], exported.json()["imageId"])
+        self.assertEqual(
+            repeated_export.json()["annotations"],
+            exported.json()["annotations"],
+        )
+        feedback_images = self.client.get(
+            "/api/dataset/images?source=feedback"
+        ).json()
+        self.assertEqual(feedback_images["total"], 1)
+        self.assertEqual(feedback_images["items"][0]["id"], detected["image"]["id"])
+
+    def test_delete_image_preserves_detection_history_and_rejects_feedback_export(self) -> None:
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "car"},
+        ).json()
+        detected = self.client.post(
+            "/api/detect/upload",
+            files={"file": ("delete-me.png", image_bytes(), "image/png")},
+        ).json()
+        detection_id = detected["detectionId"]
+        image_id = detected["image"]["id"]
+        first, second = detected["objects"]
+        reviewed = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {
+                        "id": first["id"],
+                        "status": "accepted",
+                        "classId": dataset_class["id"],
+                    },
+                    {"id": second["id"], "status": "rejected"},
+                ]
+            },
+        )
+        self.assertEqual(reviewed.status_code, 200, reviewed.text)
+        exported = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+        self.assertEqual(exported.status_code, 200, exported.text)
+        stored_path = self.store.image_path(
+            self.store.get_image(image_id)["storage_name"]
+        )
+
+        with TestClient(
+            web_app.app,
+            client=("127.0.0.1", 50000),
+        ) as local_client:
+            deleted = local_client.request(
+                "DELETE",
+                "/api/dataset/images",
+                json={"imageIds": [image_id]},
+            )
+
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertFalse(stored_path.exists())
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
+        self.assertEqual(
+            self.client.get("/api/dataset/images?source=feedback").json()["total"],
+            0,
+        )
+        self.assertEqual(
+            self.client.get("/api/dataset/classes").json()["items"][0]["count"],
+            0,
+        )
+        self.assertEqual(
+            self.client.get(f"/images/{image_id}").status_code,
+            404,
+        )
+
+        with TestClient(
+            web_app.app,
+            client=("127.0.0.1", 50000),
+        ) as local_client:
+            repeated_delete = local_client.request(
+                "DELETE",
+                "/api/dataset/images",
+                json={"imageIds": [image_id]},
+            )
+        self.assertEqual(repeated_delete.status_code, 200, repeated_delete.text)
+        self.assertEqual(repeated_delete.json(), {"deleted": [image_id], "count": 1})
+        self.assertFalse(stored_path.exists())
+
+        history_item = next(
+            item
+            for item in self.client.get("/api/history").json()["items"]
+            if item["detectionId"] == detection_id
+        )
+        self.assertTrue(history_item["imageDeleted"])
+        self.assertIsNone(history_item["thumbnailUrl"])
+        self.assertIsNone(history_item["imageUrl"])
+        self.assertEqual(history_item["fileName"], "delete-me.png")
+
+        detail = self.client.get(f"/api/detections/{detection_id}")
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertTrue(detail.json()["imageDeleted"])
+        self.assertTrue(detail.json()["image"]["imageDeleted"])
+        self.assertIsNone(detail.json()["imageUrl"])
+        self.assertIsNone(detail.json()["image"]["imageUrl"])
+        self.assertEqual(detail.json()["objects"], reviewed.json()["objects"])
+        self.assertEqual(
+            [item["status"] for item in detail.json()["objects"]],
+            ["accepted", "rejected"],
+        )
+
+        deleted_export = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+        self.assertEqual(deleted_export.status_code, 409)
+        self.assertIn("image has been deleted", deleted_export.json()["detail"])
+
+    def test_detection_review_validates_references_and_corrected_boxes(self) -> None:
+        car_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "car"},
+        ).json()
+        truck_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "truck"},
+        ).json()
+        detected = self.client.post(
+            "/api/detect/upload",
+            files={"file": ("corrected.png", image_bytes(), "image/png")},
+        ).json()
+        detection_id = detected["detectionId"]
+        first, second = detected["objects"]
+
+        atomic_review = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {"id": first["id"], "status": "accepted"},
+                    {"id": "missing-object", "status": "accepted"},
+                ]
+            },
+        )
+        self.assertEqual(atomic_review.status_code, 404)
+
+        missing_result = self.client.get("/api/detections/missing")
+        missing_review = self.client.put(
+            "/api/detections/missing/review",
+            json={"objects": [{"id": first["id"], "status": "accepted"}]},
+        )
+        self.assertEqual(missing_result.status_code, 404)
+        self.assertEqual(missing_review.status_code, 404)
+
+        invalid_class = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {
+                        "id": first["id"],
+                        "status": "accepted",
+                        "classId": "missing-class",
+                    }
+                ]
+            },
+        )
+        invalid_box = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {
+                        "id": first["id"],
+                        "status": "corrected",
+                        "classId": truck_class["id"],
+                        "x": 0.9,
+                        "y": 0.1,
+                        "width": 0.2,
+                        "height": 0.2,
+                    }
+                ]
+            },
+        )
+        invalid_status = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {"id": first["id"], "status": "pending"},
+                ]
+            },
+        )
+        self.assertEqual(invalid_class.status_code, 404)
+        self.assertEqual(invalid_box.status_code, 422)
+        self.assertEqual(invalid_status.status_code, 422)
+
+        unknown_object = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {"id": "missing-object", "status": "accepted"},
+                ]
+            },
+        )
+        self.assertEqual(unknown_object.status_code, 404)
+        self.assertEqual(
+            [
+                item["status"]
+                for item in self.client.get(
+                    f"/api/detections/{detection_id}"
+                ).json()["objects"]
+            ],
+            ["pending", "pending"],
+        )
+
+        corrected = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {
+                        "id": first["id"],
+                        "status": "corrected",
+                        "classId": truck_class["id"],
+                        "x": 0.1,
+                        "y": 0.1,
+                        "width": 0.5,
+                        "height": 0.5,
+                    },
+                    {"id": second["id"], "status": "rejected"},
+                ]
+            },
+        )
+        self.assertEqual(corrected.status_code, 200, corrected.text)
+        self.assertEqual(corrected.json()["status"], "corrected")
+        self.assertEqual(corrected.json()["objects"][0]["classId"], truck_class["id"])
+        self.assertEqual(corrected.json()["objects"][0]["status"], "corrected")
+        self.assertEqual(corrected.json()["objects"][0]["className"], "truck")
+        exported = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertEqual(
+            exported.json()["annotations"][0]["classId"],
+            truck_class["id"],
+        )
+        self.assertEqual(
+            {
+                key: exported.json()["annotations"][0][key]
+                for key in ("x", "y", "width", "height")
+            },
+            {"x": 0.1, "y": 0.1, "width": 0.5, "height": 0.5},
+        )
+        self.assertNotEqual(car_class["id"], truck_class["id"])
 
     def test_detector_uses_per_request_confidence_without_changing_default(self) -> None:
         detector = RTDETRDetector("unused-model.pt", conf_threshold=0.5)
@@ -138,9 +510,143 @@ class WebAppTests(unittest.TestCase):
         response = self.client.get("/api/history")
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["total"], 2)
         self.assertEqual(
             [item["source"] for item in response.json()["items"]],
             ["newer.jpg", "older.jpg"],
+        )
+
+    def test_history_search_filters_and_pagination(self) -> None:
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "car"},
+        ).json()
+        detections = {}
+        for filename, final_status in (
+            ("claim_front_bumper_042.jpg", "approved"),
+            ("claim_rear_bumper_043.jpg", "corrected"),
+        ):
+            detected = self.client.post(
+                "/api/detect/upload",
+                files={"file": (filename, image_bytes(), "image/jpeg")},
+            ).json()
+            detections[filename] = detected
+            decisions = []
+            for index, obj in enumerate(detected["objects"]):
+                decision = {
+                    "id": obj["id"],
+                    "status": "accepted" if final_status == "approved" else "rejected",
+                }
+                if final_status == "corrected" and index == 0:
+                    decision.update(
+                        {
+                            "status": "corrected",
+                            "classId": dataset_class["id"],
+                            "x": 0.05,
+                            "y": 0.1,
+                            "width": 0.4,
+                            "height": 0.5,
+                        }
+                    )
+                decisions.append(decision)
+            review = self.client.put(
+                f"/api/detections/{detected['detectionId']}/review",
+                json={"objects": decisions},
+            )
+            self.assertEqual(review.status_code, 200, review.text)
+            self.assertEqual(review.json()["status"], final_status)
+
+        garage_time = "2026-11-29T10:00:00+07:00"
+        self.store.create_inspection(
+            inspection_id="rtsp-garage-history",
+            time=garage_time,
+            channel="RTSP Garage Camera",
+            source="rtsp://garage-camera/live",
+            cars=0,
+            confidences=[],
+            legacy_status="สำเร็จ",
+            status="completed",
+        )
+
+        paged = self.client.get(
+            "/api/history",
+            params={"search": "claim", "source": "image", "offset": 1, "limit": 1},
+        )
+        self.assertEqual(paged.status_code, 200)
+        self.assertEqual(paged.json()["total"], 2)
+        self.assertEqual(len(paged.json()["items"]), 1)
+        self.assertEqual(
+            paged.json()["items"][0]["fileName"],
+            "claim_front_bumper_042.jpg",
+        )
+        self.assertEqual(
+            paged.json()["items"][0]["source"],
+            "claim_front_bumper_042.jpg",
+        )
+
+        approved = self.client.get(
+            "/api/history",
+            params={"search": "claim", "status": "approved", "source": "image"},
+        )
+        self.assertEqual(approved.json()["total"], 1)
+        self.assertEqual(
+            approved.json()["items"][0]["detectionId"],
+            detections["claim_front_bumper_042.jpg"]["detectionId"],
+        )
+        corrected = self.client.get(
+            "/api/history",
+            params={"status": "corrected"},
+        )
+        self.assertEqual(corrected.json()["total"], 1)
+        self.assertEqual(
+            corrected.json()["items"][0]["reviewStatus"],
+            "corrected",
+        )
+
+        stream_search = self.client.get(
+            "/api/history",
+            params={"search": "garage", "source": "rtsp"},
+        )
+        self.assertEqual(stream_search.json()["total"], 1)
+        self.assertEqual(
+            stream_search.json()["items"][0]["channel"],
+            "RTSP Garage Camera",
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/history",
+                params={"source": "video"},
+            ).json()["total"],
+            0,
+        )
+
+    def test_monitoring_summary_reports_real_metrics_and_unavailable_sources(self) -> None:
+        empty = self.client.get("/api/monitoring/summary")
+        self.assertEqual(empty.status_code, 200)
+        self.assertEqual(empty.json()["totalDetectedObjects"], 0)
+        self.assertIsNone(empty.json()["avgConfidence"])
+        self.assertIsNone(empty.json()["onlineCameras"])
+        self.assertIsNone(empty.json()["totalCameras"])
+        self.assertIsNone(empty.json()["avgFps"])
+        self.assertEqual(empty.json()["cameraMetricsStatus"], "unavailable")
+        self.assertEqual(empty.json()["fpsStatus"], "unavailable")
+        self.assertEqual(empty.json()["detectionMetricsStatus"], "no_data")
+
+        self.client.post(
+            "/api/detect/upload",
+            files={"file": ("metrics.jpg", image_bytes(), "image/jpeg")},
+        )
+        populated = self.client.get("/api/monitoring/summary")
+        self.assertEqual(populated.json()["totalDetectedObjects"], 2)
+        self.assertAlmostEqual(populated.json()["avgConfidence"], 0.88)
+        self.assertEqual(populated.json()["detectionMetricsStatus"], "available")
+        self.assertEqual(
+            populated.json()["scope"],
+            {
+                "timeRange": "all_time",
+                "reviewStatuses": "all",
+                "sources": ["image"],
+            },
         )
 
     def test_dashboard_summary_counts_statuses_outcomes_and_vehicle_records(self) -> None:

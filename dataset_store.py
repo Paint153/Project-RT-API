@@ -20,6 +20,28 @@ REVIEW_OUTCOMES = frozenset(
     {"no_observations", "observations_found", "needs_more_information"}
 )
 DEFAULT_CLASS_COLOR = "#e54b43"
+HISTORY_SOURCE_CATEGORY_SQL = """
+CASE
+    WHEN lower(i.channel) LIKE '%rtsp%'
+        OR lower(i.source) LIKE 'rtsp://%'
+        THEN 'rtsp'
+    WHEN lower(i.channel) LIKE 'video%'
+        OR lower(i.source) LIKE '%.mp4'
+        OR lower(i.source) LIKE '%.mov'
+        OR lower(i.source) LIKE '%.avi'
+        OR lower(i.source) LIKE '%.mkv'
+        OR lower(i.source) LIKE '%.webm'
+        THEN 'video'
+    WHEN d.id IS NOT NULL
+        OR lower(i.channel) IN ('upload', 'image')
+        OR lower(i.source) LIKE '%.jpg'
+        OR lower(i.source) LIKE '%.jpeg'
+        OR lower(i.source) LIKE '%.png'
+        OR lower(i.source) LIKE '%.webp'
+        THEN 'image'
+    ELSE NULL
+END
+"""
 
 
 @dataclass(frozen=True)
@@ -43,7 +65,30 @@ class NewDatasetAnnotation:
     id: str | None = None
 
 
+@dataclass(frozen=True)
+class NewDetectionObject:
+    model_class_id: int
+    model_class_name: str
+    confidence: float
+    x: float
+    y: float
+    width: float
+    height: float
+
+
 class DuplicateClassError(ValueError):
+    pass
+
+
+class DetectionResultNotFoundError(LookupError):
+    pass
+
+
+class DetectionObjectNotFoundError(LookupError):
+    pass
+
+
+class InvalidDetectionReviewError(ValueError):
     pass
 
 
@@ -188,6 +233,52 @@ class DatasetStore:
                 ON inspection_history(time DESC, id DESC)
                 """
             )
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS detection_results (
+                    id TEXT PRIMARY KEY
+                        REFERENCES inspection_history(id) ON DELETE CASCADE,
+                    image_id TEXT NOT NULL UNIQUE
+                        REFERENCES images(id) ON DELETE RESTRICT,
+                    review_status TEXT NOT NULL CHECK (
+                        review_status IN ('pending', 'approved', 'corrected')
+                    ),
+                    reviewed_at TEXT,
+                    feedback_exported_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS detection_objects (
+                    id TEXT PRIMARY KEY,
+                    detection_id TEXT NOT NULL
+                        REFERENCES detection_results(id) ON DELETE CASCADE,
+                    model_class_id INTEGER NOT NULL,
+                    model_class_name TEXT NOT NULL,
+                    detected_class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+                    class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+                    confidence REAL NOT NULL CHECK (
+                        confidence >= 0 AND confidence <= 1
+                    ),
+                    detected_x REAL NOT NULL CHECK (detected_x >= 0),
+                    detected_y REAL NOT NULL CHECK (detected_y >= 0),
+                    detected_width REAL NOT NULL CHECK (detected_width > 0),
+                    detected_height REAL NOT NULL CHECK (detected_height > 0),
+                    x REAL NOT NULL CHECK (x >= 0),
+                    y REAL NOT NULL CHECK (y >= 0),
+                    width REAL NOT NULL CHECK (width > 0),
+                    height REAL NOT NULL CHECK (height > 0),
+                    review_status TEXT NOT NULL CHECK (
+                        review_status IN (
+                            'pending', 'accepted', 'rejected', 'corrected'
+                        )
+                    ),
+                    CHECK (detected_x + detected_width <= 1),
+                    CHECK (detected_y + detected_height <= 1),
+                    CHECK (x + width <= 1),
+                    CHECK (y + height <= 1)
+                );
+                CREATE INDEX IF NOT EXISTS idx_detection_objects_result
+                    ON detection_objects(detection_id);
+                """
+            )
             if schema_version < 2:
                 connection.execute("PRAGMA user_version = 2")
             class_columns = {
@@ -201,6 +292,16 @@ class DatasetStore:
                 )
             if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
                 connection.execute("PRAGMA user_version = 3")
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 4:
+                connection.execute("PRAGMA user_version = 4")
+            image_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(images)")
+            }
+            if "deleted_at" not in image_columns:
+                connection.execute("ALTER TABLE images ADD COLUMN deleted_at TEXT")
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 5:
+                connection.execute("PRAGMA user_version = 5")
 
     def create_inspection(
         self,
@@ -358,6 +459,709 @@ class DatasetStore:
                 """,
                 (cars, json.dumps(list(confidences)), inspection_id),
             )
+
+    @staticmethod
+    def _is_valid_normalized_box(
+        x: object,
+        y: object,
+        width: object,
+        height: object,
+    ) -> bool:
+        coordinates = (x, y, width, height)
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or (
+                isinstance(value, float)
+                and not math.isfinite(value)
+            )
+            for value in coordinates
+        ):
+            return False
+        return (
+            0 <= x <= 1
+            and 0 <= y <= 1
+            and 0 < width <= 1
+            and 0 < height <= 1
+            and x + width <= 1
+            and y + height <= 1
+        )
+
+    def create_detection_result(
+        self,
+        inspection_id: str,
+        image: NewImage,
+        objects: Sequence[NewDetectionObject],
+        confidences: Sequence[float],
+    ) -> dict:
+        image_id = uuid.uuid4().hex
+        storage_name = f"{image_id}{image.extension}"
+        image_path = self.image_path(storage_name)
+        self.storage_directory.mkdir(parents=True, exist_ok=True)
+
+        for item in objects:
+            if (
+                isinstance(item.model_class_id, bool)
+                or not isinstance(item.model_class_id, int)
+                or not isinstance(item.model_class_name, str)
+                or not item.model_class_name.strip()
+                or isinstance(item.confidence, bool)
+                or not isinstance(item.confidence, (int, float))
+                or not math.isfinite(item.confidence)
+                or not 0 <= item.confidence <= 1
+                or not self._is_valid_normalized_box(
+                    item.x,
+                    item.y,
+                    item.width,
+                    item.height,
+                )
+            ):
+                raise InvalidDetectionReviewError(
+                    "Detection contains an invalid object"
+                )
+
+        written = False
+        try:
+            with image_path.open("xb") as output:
+                written = True
+                output.write(image.content)
+            now = datetime.now().astimezone().isoformat(timespec="microseconds")
+            result_status = "pending" if objects else "approved"
+            with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                inspection = connection.execute(
+                    "SELECT status FROM inspection_history WHERE id = ?",
+                    (inspection_id,),
+                ).fetchone()
+                if inspection is None:
+                    raise InspectionNotFoundError("Inspection not found")
+                if inspection["status"] != "processing":
+                    raise InvalidDetectionReviewError(
+                        "Inspection is not processing"
+                    )
+
+                connection.execute(
+                    """
+                    INSERT INTO images (
+                        id, filename, storage_name, content_type, width, height,
+                        source, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'upload', ?, NULL)
+                    """,
+                    (
+                        image_id,
+                        image.filename,
+                        storage_name,
+                        image.content_type,
+                        image.width,
+                        image.height,
+                        now,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO detection_results (
+                        id, image_id, review_status, reviewed_at,
+                        feedback_exported_at
+                    ) VALUES (?, ?, ?, NULL, NULL)
+                    """,
+                    (inspection_id, image_id, result_status),
+                )
+
+                saved_objects = []
+                for item in objects:
+                    model_class_name = unicodedata.normalize(
+                        "NFC",
+                        item.model_class_name.strip(),
+                    )
+                    class_row = connection.execute(
+                        "SELECT id FROM classes WHERE name_key = ?",
+                        (model_class_name.casefold(),),
+                    ).fetchone()
+                    class_id = class_row["id"] if class_row is not None else None
+                    object_row = {
+                        "id": uuid.uuid4().hex,
+                        "detection_id": inspection_id,
+                        "model_class_id": item.model_class_id,
+                        "model_class_name": model_class_name,
+                        "detected_class_id": class_id,
+                        "class_id": class_id,
+                        "confidence": float(item.confidence),
+                        "detected_x": float(item.x),
+                        "detected_y": float(item.y),
+                        "detected_width": float(item.width),
+                        "detected_height": float(item.height),
+                        "x": float(item.x),
+                        "y": float(item.y),
+                        "width": float(item.width),
+                        "height": float(item.height),
+                        "review_status": "pending",
+                    }
+                    saved_objects.append(object_row)
+
+                connection.executemany(
+                    """
+                    INSERT INTO detection_objects (
+                        id, detection_id, model_class_id, model_class_name,
+                        detected_class_id, class_id, confidence,
+                        detected_x, detected_y, detected_width, detected_height,
+                        x, y, width, height, review_status
+                    ) VALUES (
+                        :id, :detection_id, :model_class_id, :model_class_name,
+                        :detected_class_id, :class_id, :confidence,
+                        :detected_x, :detected_y, :detected_width, :detected_height,
+                        :x, :y, :width, :height, :review_status
+                    )
+                    """,
+                    saved_objects,
+                )
+                connection.execute(
+                    """
+                    UPDATE inspection_history
+                    SET cars = ?, confidences = ?, legacy_status = 'สำเร็จ',
+                        status = 'completed'
+                    WHERE id = ?
+                    """,
+                    (
+                        len(objects),
+                        json.dumps(list(confidences)),
+                        inspection_id,
+                    ),
+                )
+        except Exception:
+            if written:
+                image_path.unlink(missing_ok=True)
+            raise
+
+        result = self.get_detection_result(inspection_id)
+        if result is None:
+            raise RuntimeError("Detection result was not saved")
+        return result
+
+    def get_detection_result(self, detection_id: str) -> dict | None:
+        with self._connection() as connection:
+            result_row = connection.execute(
+                """
+                SELECT
+                    d.id, d.image_id, d.review_status, d.reviewed_at,
+                    d.feedback_exported_at, i.filename, i.storage_name,
+                    i.content_type, i.width, i.height, i.deleted_at,
+                    h.time AS created_at
+                FROM detection_results d
+                JOIN images i ON i.id = d.image_id
+                JOIN inspection_history h ON h.id = d.id
+                WHERE d.id = ?
+                """,
+                (detection_id,),
+            ).fetchone()
+            if result_row is None:
+                return None
+            object_rows = connection.execute(
+                """
+                SELECT
+                    o.id, o.model_class_id, o.model_class_name,
+                    o.class_id, COALESCE(c.name, o.model_class_name) AS class_name,
+                    o.confidence, o.x, o.y, o.width, o.height, o.review_status
+                FROM detection_objects o
+                LEFT JOIN classes c ON c.id = o.class_id
+                WHERE o.detection_id = ?
+                ORDER BY o.rowid
+                """,
+                (detection_id,),
+            ).fetchall()
+
+        return {
+            "id": result_row["id"],
+            "status": result_row["review_status"],
+            "createdAt": result_row["created_at"],
+            "reviewedAt": result_row["reviewed_at"],
+            "feedbackExportedAt": result_row["feedback_exported_at"],
+            "image": {
+                "id": result_row["image_id"],
+                "filename": result_row["filename"],
+                "storageName": result_row["storage_name"],
+                "contentType": result_row["content_type"],
+                "width": result_row["width"],
+                "height": result_row["height"],
+                "imageDeleted": result_row["deleted_at"] is not None,
+            },
+            "objects": [
+                {
+                    "id": row["id"],
+                    "classId": row["class_id"],
+                    "className": row["class_name"],
+                    "modelClassId": row["model_class_id"],
+                    "confidence": row["confidence"],
+                    "x": row["x"],
+                    "y": row["y"],
+                    "width": row["width"],
+                    "height": row["height"],
+                    "status": row["review_status"],
+                }
+                for row in object_rows
+            ],
+        }
+
+    def update_detection_review(
+        self,
+        detection_id: str,
+        objects: Sequence[dict],
+    ) -> dict:
+        object_ids = [item["id"] for item in objects]
+        if len(object_ids) != len(set(object_ids)):
+            raise InvalidDetectionReviewError("Object IDs must be unique")
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            detection = connection.execute(
+                "SELECT id FROM detection_results WHERE id = ?",
+                (detection_id,),
+            ).fetchone()
+            if detection is None:
+                raise DetectionResultNotFoundError("Detection result not found")
+
+            existing_rows = connection.execute(
+                """
+                SELECT * FROM detection_objects
+                WHERE detection_id = ?
+                """,
+                (detection_id,),
+            ).fetchall()
+            existing_by_id = {row["id"]: row for row in existing_rows}
+            missing_ids = set(object_ids) - set(existing_by_id)
+            if missing_ids:
+                raise DetectionObjectNotFoundError("Detection object not found")
+
+            for item in objects:
+                row = existing_by_id[item["id"]]
+                status = item["status"]
+                if status not in {"accepted", "rejected", "corrected"}:
+                    raise InvalidDetectionReviewError(
+                        "Review status must be accepted, rejected, or corrected"
+                    )
+                class_id = item.get("class_id", row["class_id"])
+                if class_id is not None and connection.execute(
+                    "SELECT 1 FROM classes WHERE id = ?",
+                    (class_id,),
+                ).fetchone() is None:
+                    raise DatasetClassNotFoundError("Class not found")
+
+                box = {
+                    coordinate: item.get(coordinate, row[coordinate])
+                    for coordinate in ("x", "y", "width", "height")
+                }
+                if not self._is_valid_normalized_box(
+                    box["x"],
+                    box["y"],
+                    box["width"],
+                    box["height"],
+                ):
+                    raise InvalidDetectionReviewError(
+                        "Bounding box must be normalized and within the image"
+                    )
+                changed_this_request = (
+                    class_id != row["class_id"]
+                    or box["x"] != row["x"]
+                    or box["y"] != row["y"]
+                    or box["width"] != row["width"]
+                    or box["height"] != row["height"]
+                )
+                corrected = (
+                    class_id != row["detected_class_id"]
+                    or box["x"] != row["detected_x"]
+                    or box["y"] != row["detected_y"]
+                    or box["width"] != row["detected_width"]
+                    or box["height"] != row["detected_height"]
+                )
+                if status == "rejected" and changed_this_request:
+                    raise InvalidDetectionReviewError(
+                        "Rejected objects cannot include corrections"
+                    )
+                if status == "corrected" and not corrected:
+                    raise InvalidDetectionReviewError(
+                        "Corrected objects must change class or bounding box"
+                    )
+                saved_status = (
+                    "rejected"
+                    if status == "rejected"
+                    else "corrected"
+                    if corrected
+                    else "accepted"
+                )
+                connection.execute(
+                    """
+                    UPDATE detection_objects
+                    SET class_id = ?, x = ?, y = ?, width = ?, height = ?,
+                        review_status = ?
+                    WHERE id = ? AND detection_id = ?
+                    """,
+                    (
+                        class_id,
+                        box["x"],
+                        box["y"],
+                        box["width"],
+                        box["height"],
+                        saved_status,
+                        item["id"],
+                        detection_id,
+                    ),
+                )
+
+            statuses = [
+                row["review_status"]
+                for row in connection.execute(
+                    """
+                    SELECT review_status FROM detection_objects
+                    WHERE detection_id = ?
+                    """,
+                    (detection_id,),
+                ).fetchall()
+            ]
+            overall_status = (
+                "pending"
+                if "pending" in statuses
+                else "corrected"
+                if "corrected" in statuses
+                else "approved"
+            )
+            reviewed_at = datetime.now().astimezone().isoformat(
+                timespec="microseconds"
+            )
+            connection.execute(
+                """
+                UPDATE detection_results
+                SET review_status = ?, reviewed_at = ?
+                WHERE id = ?
+                """,
+                (overall_status, reviewed_at, detection_id),
+            )
+
+        result = self.get_detection_result(detection_id)
+        if result is None:
+            raise RuntimeError("Detection result disappeared after review")
+        return result
+
+    def export_detection_feedback(self, detection_id: str) -> dict:
+        exported_at = datetime.now().astimezone().isoformat(
+            timespec="microseconds"
+        )
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            detection = connection.execute(
+                """
+                SELECT d.image_id, d.review_status, i.source, i.deleted_at
+                FROM detection_results d
+                JOIN images i ON i.id = d.image_id
+                WHERE d.id = ?
+                """,
+                (detection_id,),
+            ).fetchone()
+            if detection is None:
+                raise DetectionResultNotFoundError("Detection result not found")
+            if detection["deleted_at"] is not None:
+                raise InvalidDetectionReviewError(
+                    "Cannot export feedback because the source image has been deleted"
+                )
+            if detection["review_status"] == "pending":
+                raise InvalidDetectionReviewError(
+                    "All detection objects must be reviewed before export"
+                )
+
+            image_id = detection["image_id"]
+            accepted_objects = connection.execute(
+                """
+                SELECT id, class_id, x, y, width, height
+                FROM detection_objects
+                WHERE detection_id = ?
+                    AND review_status IN ('accepted', 'corrected')
+                ORDER BY rowid
+                """,
+                (detection_id,),
+            ).fetchall()
+            class_ids = {row["class_id"] for row in accepted_objects}
+            if None in class_ids:
+                raise DatasetClassNotFoundError(
+                    "Accepted detections must be assigned to a dataset class"
+                )
+            if class_ids:
+                placeholders = ",".join("?" for _ in class_ids)
+                class_rows = connection.execute(
+                    f"SELECT id FROM classes WHERE id IN ({placeholders})",
+                    list(class_ids),
+                ).fetchall()
+                if {row["id"] for row in class_rows} != class_ids:
+                    raise DatasetClassNotFoundError("Class not found")
+
+            connection.execute(
+                "DELETE FROM annotations WHERE image_id = ?",
+                (image_id,),
+            )
+            connection.execute(
+                "DELETE FROM image_labels WHERE image_id = ?",
+                (image_id,),
+            )
+            connection.executemany(
+                """
+                INSERT INTO image_labels (image_id, class_id) VALUES (?, ?)
+                """,
+                [(image_id, class_id) for class_id in sorted(class_ids)],
+            )
+            saved_annotations = [
+                {
+                    "id": row["id"],
+                    "image_id": image_id,
+                    "class_id": row["class_id"],
+                    "x": row["x"],
+                    "y": row["y"],
+                    "width": row["width"],
+                    "height": row["height"],
+                }
+                for row in accepted_objects
+            ]
+            connection.executemany(
+                """
+                INSERT INTO annotations (
+                    id, image_id, class_id, x, y, width, height
+                ) VALUES (
+                    :id, :image_id, :class_id, :x, :y, :width, :height
+                )
+                """,
+                saved_annotations,
+            )
+            connection.execute(
+                """
+                UPDATE images
+                SET source = 'feedback', updated_at = ?
+                WHERE id = ?
+                """,
+                (exported_at, image_id),
+            )
+            connection.execute(
+                """
+                UPDATE detection_results SET feedback_exported_at = ?
+                WHERE id = ?
+                """,
+                (exported_at, detection_id),
+            )
+
+        return {
+            "detectionId": detection_id,
+            "imageId": image_id,
+            "source": "feedback",
+            "exportedAt": exported_at,
+            "annotations": [
+                {
+                    "id": row["id"],
+                    "classId": row["class_id"],
+                    "x": row["x"],
+                    "y": row["y"],
+                    "width": row["width"],
+                    "height": row["height"],
+                }
+                for row in saved_annotations
+            ],
+        }
+
+    def list_inspection_history(self, limit: int = 300) -> list[dict]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    i.id, i.time, i.channel, i.source, i.cars, i.confidences,
+                    i.legacy_status, i.status, i.review_outcome,
+                    d.id AS detection_id, d.review_status AS detection_status,
+                    d.image_id, im.deleted_at
+                FROM inspection_history i
+                LEFT JOIN detection_results d ON d.id = i.id
+                LEFT JOIN images im ON im.id = d.image_id
+                ORDER BY i.time DESC, i.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "time": row["time"],
+                "channel": row["channel"],
+                "source": row["source"],
+                "cars": row["cars"],
+                "confidences": json.loads(row["confidences"]),
+                "legacy_status": row["legacy_status"],
+                "status": row["status"],
+                "review_outcome": row["review_outcome"],
+                "detection_id": row["detection_id"],
+                "detection_status": row["detection_status"],
+                "image_id": row["image_id"],
+                "image_deleted": row["deleted_at"] is not None,
+            }
+            for row in rows
+        ]
+
+    def search_inspection_history(
+        self,
+        *,
+        search: str | None,
+        status: str | None,
+        source: str | None,
+        offset: int,
+        limit: int,
+    ) -> dict:
+        clauses = []
+        parameters: list[object] = []
+        if search and search.strip():
+            escaped_search = (
+                search.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            search_pattern = f"%{escaped_search}%"
+            clauses.append(
+                """
+                (
+                    lower(i.source) LIKE lower(?) ESCAPE '\\'
+                    OR lower(i.channel) LIKE lower(?) ESCAPE '\\'
+                    OR lower(COALESCE(im.filename, '')) LIKE lower(?) ESCAPE '\\'
+                )
+                """
+            )
+            parameters.extend([search_pattern] * 3)
+        if status is not None:
+            clauses.append("d.review_status = ?")
+            parameters.append(status)
+        if source is not None:
+            clauses.append(f"({HISTORY_SOURCE_CATEGORY_SQL}) = ?")
+            parameters.append(source)
+
+        where_clause = (
+            f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        )
+        joins = """
+            FROM inspection_history i
+            LEFT JOIN detection_results d ON d.id = i.id
+            LEFT JOIN images im ON im.id = d.image_id
+        """
+        with self._connection() as connection:
+            total = connection.execute(
+                f"SELECT COUNT(*) {joins} {where_clause}",
+                parameters,
+            ).fetchone()[0]
+            rows = connection.execute(
+                f"""
+                SELECT
+                    i.id, i.time, i.channel, i.source, i.cars, i.confidences,
+                    i.legacy_status, i.status, i.review_outcome,
+                    d.id AS detection_id, d.review_status AS detection_status,
+                    d.image_id, im.filename, im.deleted_at,
+                    ({HISTORY_SOURCE_CATEGORY_SQL}) AS source_type
+                {joins}
+                {where_clause}
+                ORDER BY i.time DESC, i.rowid DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*parameters, limit, offset],
+            ).fetchall()
+
+            detection_ids = [
+                row["detection_id"]
+                for row in rows
+                if row["detection_id"] is not None
+            ]
+            object_rows = []
+            if detection_ids:
+                placeholders = ",".join("?" for _ in detection_ids)
+                object_rows = connection.execute(
+                    f"""
+                    SELECT
+                        o.detection_id, o.confidence,
+                        COALESCE(c.name, o.model_class_name) AS class_name
+                    FROM detection_objects o
+                    LEFT JOIN classes c ON c.id = o.class_id
+                    WHERE o.detection_id IN ({placeholders})
+                    ORDER BY o.rowid
+                    """,
+                    detection_ids,
+                ).fetchall()
+
+        aggregates: dict[str, dict] = {
+            detection_id: {"classes": [], "confidence_sum": 0.0, "count": 0}
+            for detection_id in detection_ids
+        }
+        for object_row in object_rows:
+            aggregate = aggregates[object_row["detection_id"]]
+            class_name = object_row["class_name"]
+            if class_name not in aggregate["classes"]:
+                aggregate["classes"].append(class_name)
+            aggregate["confidence_sum"] += object_row["confidence"]
+            aggregate["count"] += 1
+
+        items = []
+        for row in rows:
+            detection_id = row["detection_id"]
+            aggregate = aggregates.get(detection_id)
+            avg_confidence = None
+            detected_classes = []
+            if aggregate is not None:
+                detected_classes = aggregate["classes"]
+                if aggregate["count"]:
+                    avg_confidence = (
+                        aggregate["confidence_sum"] / aggregate["count"]
+                    )
+            items.append(
+                {
+                    "id": row["id"],
+                    "time": row["time"],
+                    "channel": row["channel"],
+                    "source": row["source"],
+                    "cars": row["cars"],
+                    "confidences": json.loads(row["confidences"]),
+                    "legacy_status": row["legacy_status"],
+                    "status": row["status"],
+                    "review_outcome": row["review_outcome"],
+                    "detection_id": detection_id,
+                    "detection_status": row["detection_status"],
+                    "image_id": row["image_id"],
+                    "image_deleted": row["deleted_at"] is not None,
+                    "filename": row["filename"],
+                    "source_type": row["source_type"],
+                    "detected_classes": detected_classes,
+                    "avg_confidence": avg_confidence,
+                }
+            )
+        return {"items": items, "total": total}
+
+    def get_monitoring_summary(self) -> dict:
+        with self._connection() as connection:
+            totals = connection.execute(
+                """
+                SELECT COUNT(o.id) AS total_objects, AVG(o.confidence) AS average
+                FROM detection_objects o
+                JOIN detection_results d ON d.id = o.detection_id
+                """
+            ).fetchone()
+
+        total_objects = totals["total_objects"]
+        return {
+            "onlineCameras": None,
+            "totalCameras": None,
+            "totalDetectedObjects": total_objects,
+            "avgConfidence": (
+                float(totals["average"])
+                if totals["average"] is not None
+                else None
+            ),
+            "avgFps": None,
+            "cameraMetricsStatus": "unavailable",
+            "fpsStatus": "unavailable",
+            "detectionMetricsStatus": (
+                "available" if total_objects else "no_data"
+            ),
+            "scope": {
+                "timeRange": "all_time",
+                "reviewStatuses": "all",
+                "sources": ["image"],
+            },
+        }
 
     def get_dashboard_summary(self, limit: int = 20) -> dict:
         with self._connection() as connection:
@@ -517,6 +1321,7 @@ class DatasetStore:
     ) -> tuple[list[dict], int]:
         clauses: list[str] = []
         parameters: list[object] = []
+        clauses.append("i.deleted_at IS NULL")
 
         if search:
             escaped_search = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -591,7 +1396,10 @@ class DatasetStore:
         placeholders = ",".join("?" for _ in image_ids)
         with self._connection() as connection:
             rows = connection.execute(
-                f"SELECT * FROM images WHERE id IN ({placeholders})",
+                f"""
+                SELECT * FROM images
+                WHERE id IN ({placeholders}) AND deleted_at IS NULL
+                """,
                 list(image_ids),
             ).fetchall()
             rows_by_id = {row["id"]: row for row in rows}
@@ -627,14 +1435,17 @@ class DatasetStore:
             with self._connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 rows = connection.execute(
-                    f"SELECT id, storage_name FROM images WHERE id IN ({placeholders})",
+                    f"""
+                    SELECT id, storage_name
+                    FROM images
+                    WHERE id IN ({placeholders})
+                    """,
                     list(image_ids),
                 ).fetchall()
                 if len(rows) != len(image_ids):
                     raise DatasetImagesNotFoundError(
                         "One or more image IDs do not exist"
                     )
-
                 for row in rows:
                     image_path = self.image_path(row["storage_name"])
                     if not image_path.is_file():
@@ -646,7 +1457,23 @@ class DatasetStore:
                     staged_files.append((staged_path, image_path))
 
                 connection.execute(
-                    f"DELETE FROM images WHERE id IN ({placeholders})",
+                    f"""
+                    UPDATE images
+                    SET deleted_at = COALESCE(deleted_at, ?)
+                    WHERE id IN ({placeholders})
+                    """,
+                    [
+                        datetime.now().astimezone().isoformat(
+                            timespec="microseconds"
+                        ),
+                        *image_ids,
+                    ],
+                )
+                connection.execute(
+                    f"""
+                    DELETE FROM roboflow_uploads
+                    WHERE image_id IN ({placeholders})
+                    """,
                     list(image_ids),
                 )
         except Exception:
@@ -676,9 +1503,11 @@ class DatasetStore:
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT c.id, c.name, c.color, COUNT(a.id) AS count
+                SELECT c.id, c.name, c.color, COUNT(i.id) AS count
                 FROM classes c
                 LEFT JOIN annotations a ON a.class_id = c.id
+                LEFT JOIN images i
+                    ON i.id = a.image_id AND i.deleted_at IS NULL
                 GROUP BY c.id, c.name, c.color
                 ORDER BY c.name COLLATE NOCASE, c.id
                 """
@@ -763,9 +1592,11 @@ class DatasetStore:
                     return None
                 row = connection.execute(
                     """
-                    SELECT c.id, c.name, c.color, COUNT(a.id) AS count
+                    SELECT c.id, c.name, c.color, COUNT(i.id) AS count
                     FROM classes c
                     LEFT JOIN annotations a ON a.class_id = c.id
+                    LEFT JOIN images i
+                        ON i.id = a.image_id AND i.deleted_at IS NULL
                     WHERE c.id = ?
                     GROUP BY c.id, c.name, c.color
                     """,
@@ -813,7 +1644,7 @@ class DatasetStore:
     def get_annotations(self, image_id: str) -> list[dict]:
         with self._connection() as connection:
             image = connection.execute(
-                "SELECT id FROM images WHERE id = ?",
+                "SELECT id FROM images WHERE id = ? AND deleted_at IS NULL",
                 (image_id,),
             ).fetchone()
             if image is None:
@@ -855,7 +1686,10 @@ class DatasetStore:
                 any(
                     isinstance(value, bool)
                     or not isinstance(value, (int, float))
-                    or not math.isfinite(value)
+                    or (
+                        isinstance(value, float)
+                        and not math.isfinite(value)
+                    )
                     for value in coordinates
                 )
                 or not (
@@ -874,7 +1708,7 @@ class DatasetStore:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             image = connection.execute(
-                "SELECT id FROM images WHERE id = ?",
+                "SELECT id FROM images WHERE id = ? AND deleted_at IS NULL",
                 (image_id,),
             ).fetchone()
             if image is None:

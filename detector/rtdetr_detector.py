@@ -22,6 +22,8 @@ class Detection:
     x2: int
     y2: int
     confidence: float
+    class_id: int = CAR_CLASS_ID
+    class_name: str = "car"
 
 
 class RTDETRDetector:
@@ -118,6 +120,15 @@ class RTDETRDetector:
         ):
 
             if class_id == CAR_CLASS_ID:
+                names = getattr(self._model, "names", None)
+                if isinstance(names, dict):
+                    class_name = names.get(class_id, names.get(str(class_id)))
+                elif isinstance(names, (list, tuple)) and class_id < len(names):
+                    class_name = names[class_id]
+                else:
+                    class_name = None
+                if not isinstance(class_name, str) or not class_name:
+                    class_name = "car"
 
                 detections.append(
                     Detection(
@@ -126,6 +137,8 @@ class RTDETRDetector:
                         int(x2),
                         int(y2),
                         float(score),
+                        int(class_id),
+                        class_name,
                     )
                 )
 

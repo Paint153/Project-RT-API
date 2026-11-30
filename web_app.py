@@ -30,13 +30,17 @@ from dataset_store import (
     DatasetImagesNotFoundError,
     DatasetStore,
     DEFAULT_CLASS_COLOR,
+    DetectionObjectNotFoundError,
+    DetectionResultNotFoundError,
     DuplicateClassError,
     InvalidDatasetAnnotationError,
+    InvalidDetectionReviewError,
     InspectionNotFoundError,
     InvalidInspectionTransitionError,
     InvalidInspectionUpdateError,
     ImageStorageCleanupError,
     NewDatasetAnnotation,
+    NewDetectionObject,
     NewImage,
 )
 from roboflow_client import (
@@ -257,6 +261,45 @@ def serialize_dataset_image(image: dict, request: Request) -> dict:
     }
 
 
+def serialize_detection_result(result: dict, request: Request) -> dict:
+    image = result["image"]
+    image_deleted = image["imageDeleted"]
+    detections = [
+        {**item, "reviewStatus": item["status"]}
+        for item in result["objects"]
+    ]
+    image_url = (
+        None
+        if image_deleted
+        else str(
+            request.url_for("get_dataset_image", image_id=image["id"])
+        )
+    )
+    return {
+        "id": result["id"],
+        "status": result["status"],
+        "reviewStatus": result["status"],
+        "createdAt": result["createdAt"],
+        "reviewedAt": result["reviewedAt"],
+        "feedbackExportedAt": result["feedbackExportedAt"],
+        "modelName": "RT-DETR",
+        "modelVersion": None,
+        "imageDeleted": image_deleted,
+        "imageUrl": image_url,
+        "image": {
+            "id": image["id"],
+            "filename": image["filename"],
+            "imageUrl": image_url,
+            "imageDeleted": image_deleted,
+            "contentType": image["contentType"],
+            "width": image["width"],
+            "height": image["height"],
+        },
+        "objects": detections,
+        "detections": detections,
+    }
+
+
 class DatasetClassPayload(BaseModel):
     name: str
     color: StrictStr = DEFAULT_CLASS_COLOR
@@ -304,6 +347,39 @@ class InspectionUpdatePayload(BaseModel):
     ] | None = Field(default=None, alias="reviewOutcome")
 
 
+class DetectionObjectReviewPayload(BaseModel):
+    id: StrictStr = Field(min_length=1, max_length=64)
+    status: Literal["accepted", "rejected", "corrected"]
+    class_id: StrictStr | None = Field(
+        default=None,
+        alias="classId",
+        min_length=1,
+        max_length=64,
+    )
+    x: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    y: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    width: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+    height: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+
+    @validator("x", "y", "width", "height", pre=True)
+    def validate_optional_numeric_coordinate(cls, value: object) -> object:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+        ):
+            raise ValueError("Coordinates must be numbers")
+        return value
+
+    class Config:
+        extra = "forbid"
+
+
+class DetectionReviewPayload(BaseModel):
+    objects: list[DetectionObjectReviewPayload]
+
+    class Config:
+        extra = "forbid"
+
+
 def get_roboflow_client() -> RoboflowClient:
     try:
         settings = RoboflowSettings.from_environment()
@@ -339,11 +415,127 @@ async def startup() -> None:
 
 
 @app.get("/api/history")
-async def get_history() -> dict:
-
-    return {
-        "items": list(history)
+async def get_history(
+    request: Request,
+    search: str | None = Query(default=None, max_length=255),
+    status: Literal["pending", "approved", "corrected"] | None = None,
+    source: Literal["image", "video", "rtsp"] | None = None,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=300, ge=1, le=300),
+) -> dict:
+    fallback_statuses = {
+        "pending": "Ready",
+        "processing": "กำลังประมวลผล",
+        "completed": "สำเร็จ",
+        "failed": "ล้มเหลว",
     }
+    ephemeral_items = [
+        item
+        for item in history
+        if item["channel"] == "System"
+        and status is None
+        and source is None
+        and (
+            not search
+            or search.casefold() in item["channel"].casefold()
+            or search.casefold() in item["source"].casefold()
+        )
+    ]
+    persistent_offset = max(offset - len(ephemeral_items), 0)
+    persisted = dataset_store.search_inspection_history(
+        search=search,
+        status=status,
+        source=source,
+        offset=persistent_offset,
+        limit=limit + len(ephemeral_items),
+    )
+
+    items = []
+    for row in persisted["items"]:
+        inspection_status = row["status"]
+        if inspection_status is None and row["legacy_status"] == "Ready":
+            inspection_status = "pending"
+        image_deleted = row["image_deleted"]
+        image_url = (
+            str(
+                request.url_for(
+                    "get_dataset_image",
+                    image_id=row["image_id"],
+                )
+            )
+            if row["image_id"] is not None and not image_deleted
+            else None
+        )
+        item = {
+            "id": row["id"],
+            "time": row["time"],
+            "channel": row["channel"],
+            "source": row["source"],
+            "cars": row["cars"],
+            "confidences": row["confidences"],
+            "status": row["legacy_status"]
+            or fallback_statuses.get(inspection_status, ""),
+            "inspectionStatus": inspection_status,
+            "reviewOutcome": row["review_outcome"],
+            "detectionId": row["detection_id"],
+            "thumbnailUrl": image_url,
+            "fileName": row["filename"]
+            or (
+                row["source"]
+                if row["source_type"] in ("image", "video")
+                else None
+            ),
+            "sourceType": row["source_type"],
+            "createdAt": row["time"],
+            "detectedClasses": row["detected_classes"],
+            "avgConfidence": row["avg_confidence"],
+            "reviewStatus": row["detection_status"],
+            "imageDeleted": image_deleted,
+        }
+        if row["detection_id"] is not None:
+            item.update(
+                {
+                    "imageId": row["image_id"],
+                    "imageUrl": image_url,
+                }
+            )
+        items.append(item)
+
+    for item in ephemeral_items:
+        items.append(
+            {
+                **item,
+                "detectionId": None,
+                "thumbnailUrl": None,
+                "fileName": None,
+                "sourceType": None,
+                "createdAt": item["time"],
+                "detectedClasses": [],
+                "avgConfidence": None,
+                "reviewStatus": None,
+            }
+        )
+    history_order = {
+        item["id"]: index for index, item in enumerate(history)
+    }
+    items.sort(
+        key=lambda item: (
+            item["time"],
+            -history_order.get(item["id"], len(history) + 1),
+            item["id"],
+        ),
+        reverse=True,
+    )
+    relative_offset = offset - persistent_offset
+    return {
+        "items": items[relative_offset:relative_offset + limit],
+        "total": persisted["total"] + len(ephemeral_items),
+    }
+
+
+@app.get("/api/monitoring/summary")
+async def get_monitoring_summary() -> dict:
+    return dataset_store.get_monitoring_summary()
 
 
 @app.get("/api/dashboard/summary")
@@ -383,6 +575,77 @@ async def update_inspection(
         "id": updated["id"],
         "status": updated["status"],
         "reviewOutcome": updated["review_outcome"],
+    }
+
+
+@app.get("/api/detections/{detection_id}")
+async def get_detection_result(
+    detection_id: str,
+    request: Request,
+) -> dict:
+    result = dataset_store.get_detection_result(detection_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Detection result not found")
+    return serialize_detection_result(result, request)
+
+
+@app.put("/api/detections/{detection_id}/review")
+async def review_detection_result(
+    detection_id: str,
+    payload: DetectionReviewPayload,
+    request: Request,
+) -> dict:
+    objects = [
+        item.model_dump(exclude_unset=True)
+        if hasattr(item, "model_dump")
+        else item.dict(exclude_unset=True)
+        for item in payload.objects
+    ]
+    try:
+        result = dataset_store.update_detection_review(
+            detection_id,
+            objects,
+        )
+    except (DetectionResultNotFoundError, DetectionObjectNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DatasetClassNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidDetectionReviewError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return serialize_detection_result(result, request)
+
+
+@app.post("/api/detections/{detection_id}/export-feedback")
+async def export_detection_feedback(
+    detection_id: str,
+    request: Request,
+) -> dict:
+    try:
+        exported = dataset_store.export_detection_feedback(detection_id)
+    except DetectionResultNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DatasetClassNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidDetectionReviewError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    image = dataset_store.get_image(exported["imageId"])
+    if image is None:
+        raise HTTPException(status_code=404, detail="Feedback image not found")
+    return {
+        **exported,
+        "image": {
+            "id": image["id"],
+            "filename": image["filename"],
+            "imageUrl": str(
+                request.url_for("get_dataset_image", image_id=image["id"])
+            ),
+            "source": image["source"],
+            "labels": image["labels"],
+            "status": "labeled" if image["labels"] else "unlabeled",
+            "width": image["width"],
+            "height": image["height"],
+        },
     }
 
 
@@ -689,6 +952,7 @@ async def create_roboflow_session(
 
 @app.post("/api/detect/upload")
 async def detect_upload(
+    request: Request,
     file: UploadFile = File(...),
     conf: float = Query(default=0.5),
 ) -> JSONResponse:
@@ -706,7 +970,7 @@ async def detect_upload(
             detail="Image must be no larger than 20 MB",
         )
 
-    frame, _, _, _, _ = decode_supported_image(data)
+    frame, extension, content_type, width, height = decode_supported_image(data)
     filename = safe_original_filename(file.filename)
     inspection_id = uuid.uuid4().hex
     pending_record = dataset_store.create_inspection(
@@ -752,11 +1016,55 @@ async def detect_upload(
         ) from exc
 
     confidence_values = [round(item.confidence, 3) for item in detections]
-    dataset_store.complete_inspection(
-        inspection_id,
-        cars=len(detections),
-        confidences=confidence_values,
-    )
+    try:
+        result = dataset_store.create_detection_result(
+            inspection_id,
+            NewImage(
+                filename=filename,
+                content=data,
+                extension=extension,
+                content_type=content_type,
+                width=width,
+                height=height,
+                source="upload",
+            ),
+            [
+                NewDetectionObject(
+                    model_class_id=item.class_id,
+                    model_class_name=item.class_name,
+                    confidence=item.confidence,
+                    x=item.x1 / width,
+                    y=item.y1 / height,
+                    width=(item.x2 - item.x1) / width,
+                    height=(item.y2 - item.y1) / height,
+                )
+                for item in detections
+            ],
+            confidence_values,
+        )
+    except Exception as exc:
+        dataset_store.update_inspection(
+            inspection_id,
+            status="failed",
+            update_status=True,
+        )
+        add_history(
+            "upload",
+            filename,
+            0,
+            "ล้มเหลว",
+            [],
+            inspection_id=inspection_id,
+            inspection_status="failed",
+            record_time=pending_record["time"],
+            persist=False,
+        )
+        logger.exception("Could not save detection result")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save detection result",
+        ) from exc
+
     add_history(
         "upload",
         filename,
@@ -769,6 +1077,7 @@ async def detect_upload(
         persist=False,
     )
 
+    serialized_result = serialize_detection_result(result, request)
     return JSONResponse(
         {
             "carCount": len(detections),
@@ -785,5 +1094,9 @@ async def detect_upload(
                 }
                 for item in detections
             ],
+            "detectionId": result["id"],
+            "reviewStatus": result["status"],
+            "image": serialized_result["image"],
+            "objects": serialized_result["objects"],
         }
     )
