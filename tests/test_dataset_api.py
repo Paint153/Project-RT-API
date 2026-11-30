@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from io import BytesIO
@@ -13,7 +15,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 import web_app
-from dataset_store import DatasetStore, NewImage
+from dataset_store import DEFAULT_CLASS_COLOR, DatasetStore, NewImage
 from roboflow_client import (
     RoboflowClient,
     RoboflowSettings,
@@ -238,12 +240,18 @@ class DatasetApiTests(unittest.TestCase):
             dict(valid, y=0.8, height=0.3),
             dict(valid, x=True),
             dict(valid, x="0.1"),
+            dict(valid, x=float("nan")),
+            dict(valid, y=float("inf")),
         ]
         for invalid_box in invalid_boxes:
             with self.subTest(box=invalid_box):
                 response = self.client.put(
                     endpoint,
-                    json={"annotations": [invalid_box]},
+                    content=json.dumps(
+                        {"annotations": [invalid_box]},
+                        allow_nan=True,
+                    ),
+                    headers={"Content-Type": "application/json"},
                 )
                 self.assertEqual(response.status_code, 422)
                 self.assertEqual(self.client.get(endpoint).json(), saved.json())
@@ -380,6 +388,8 @@ class DatasetApiTests(unittest.TestCase):
         )
         self.assertEqual(created.status_code, 201)
         self.assertEqual(created.json()["name"], "bumper_damage")
+        self.assertEqual(created.json()["color"], DEFAULT_CLASS_COLOR)
+        self.assertEqual(created.json()["count"], 0)
         class_id = created.json()["id"]
 
         classes = self.client.get("/api/dataset/classes")
@@ -399,7 +409,15 @@ class DatasetApiTests(unittest.TestCase):
             json={"name": "front_panel"},
         )
         self.assertEqual(updated.status_code, 200)
-        self.assertEqual(updated.json(), {"id": class_id, "name": "front_panel"})
+        self.assertEqual(
+            updated.json(),
+            {
+                "id": class_id,
+                "name": "front_panel",
+                "color": DEFAULT_CLASS_COLOR,
+                "count": 0,
+            },
+        )
 
         other_class = self.client.post(
             "/api/dataset/classes",
@@ -411,11 +429,120 @@ class DatasetApiTests(unittest.TestCase):
         )
         self.assertEqual(duplicate_update.status_code, 409)
 
+        for invalid_color in ("red", "#fff", "#GG0000", "#1234567", " #123456"):
+            with self.subTest(color=invalid_color):
+                invalid = self.client.post(
+                    "/api/dataset/classes",
+                    json={"name": "invalid_color", "color": invalid_color},
+                )
+                self.assertEqual(invalid.status_code, 422)
+
         missing = self.client.put(
             "/api/dataset/classes/not-found",
             json={"name": "another_class"},
         )
         self.assertEqual(missing.status_code, 404)
+
+    def test_class_color_and_annotation_count_are_persistent_and_live(self) -> None:
+        image = self.upload_batch(["annotated.png"])[0]
+        created = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "bumper_damage", "color": "#12aBcD"},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        dataset_class = created.json()
+        self.assertEqual(dataset_class["color"], "#12aBcD")
+        self.assertEqual(dataset_class["count"], 0)
+        annotation_endpoint = (
+            f"/api/dataset/images/{image['id']}/annotations"
+        )
+        annotation = {
+            "classId": dataset_class["id"],
+            "x": 0.1,
+            "y": 0.2,
+            "width": 0.3,
+            "height": 0.4,
+        }
+
+        saved = self.client.put(
+            annotation_endpoint,
+            json={"annotations": [annotation]},
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        listed = self.client.get("/api/dataset/classes").json()["items"][0]
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["color"], "#12aBcD")
+
+        renamed = self.client.put(
+            f"/api/dataset/classes/{dataset_class['id']}",
+            json={"name": "front_panel"},
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["id"], dataset_class["id"])
+        self.assertEqual(renamed.json()["color"], "#12aBcD")
+        self.assertEqual(renamed.json()["count"], 1)
+        self.assertEqual(
+            self.client.get(annotation_endpoint).json()["annotations"][0]["classId"],
+            dataset_class["id"],
+        )
+
+        recolored = self.client.put(
+            f"/api/dataset/classes/{dataset_class['id']}",
+            json={"name": "front_panel", "color": "#abcdef"},
+        )
+        self.assertEqual(recolored.status_code, 200, recolored.text)
+        self.assertEqual(recolored.json()["color"], "#abcdef")
+        self.assertEqual(recolored.json()["count"], 1)
+
+        cleared = self.client.put(
+            annotation_endpoint,
+            json={"annotations": []},
+        )
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertEqual(
+            self.client.get("/api/dataset/classes").json()["items"][0]["count"],
+            0,
+        )
+
+    def test_legacy_class_rows_receive_default_color_migration(self) -> None:
+        database_path = Path(self.temp_directory.name) / "legacy.sqlite3"
+        connection = sqlite3.connect(database_path)
+        try:
+            connection.execute(
+                """
+                CREATE TABLE classes (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    name_key TEXT NOT NULL UNIQUE
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO classes (id, name, name_key) VALUES (?, ?, ?)",
+                ("legacy-class", "legacy", "legacy"),
+            )
+            connection.execute("PRAGMA user_version = 2")
+            connection.commit()
+        finally:
+            connection.close()
+
+        legacy_store = DatasetStore(
+            database_path,
+            Path(self.temp_directory.name) / "legacy-images",
+        )
+        legacy_store.initialize()
+
+        self.assertEqual(
+            legacy_store.list_classes(),
+            [
+                {
+                    "id": "legacy-class",
+                    "name": "legacy",
+                    "color": DEFAULT_CLASS_COLOR,
+                    "count": 0,
+                }
+            ],
+        )
 
     def test_class_delete_removes_labels_and_updates_images(self) -> None:
         images = self.upload_batch()

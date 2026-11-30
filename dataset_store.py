@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
 import unicodedata
 import uuid
@@ -17,6 +19,7 @@ INSPECTION_STATUSES = frozenset(
 REVIEW_OUTCOMES = frozenset(
     {"no_observations", "observations_found", "needs_more_information"}
 )
+DEFAULT_CLASS_COLOR = "#e54b43"
 
 
 @dataclass(frozen=True)
@@ -116,7 +119,8 @@ class DatasetStore:
                 CREATE TABLE IF NOT EXISTS classes (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
-                    name_key TEXT NOT NULL UNIQUE
+                    name_key TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL DEFAULT '#e54b43'
                 );
                 CREATE TABLE IF NOT EXISTS image_labels (
                     image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
@@ -186,6 +190,17 @@ class DatasetStore:
             )
             if schema_version < 2:
                 connection.execute("PRAGMA user_version = 2")
+            class_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(classes)")
+            }
+            if "color" not in class_columns:
+                connection.execute(
+                    "ALTER TABLE classes ADD COLUMN color TEXT NOT NULL "
+                    "DEFAULT '#e54b43'"
+                )
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+                connection.execute("PRAGMA user_version = 3")
 
     def create_inspection(
         self,
@@ -660,9 +675,23 @@ class DatasetStore:
     def list_classes(self) -> list[dict]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT id, name FROM classes ORDER BY name COLLATE NOCASE, id"
+                """
+                SELECT c.id, c.name, c.color, COUNT(a.id) AS count
+                FROM classes c
+                LEFT JOIN annotations a ON a.class_id = c.id
+                GROUP BY c.id, c.name, c.color
+                ORDER BY c.name COLLATE NOCASE, c.id
+                """
             ).fetchall()
-        return [{"id": row["id"], "name": row["name"]} for row in rows]
+        return [
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "color": row["color"],
+                "count": row["count"],
+            }
+            for row in rows
+        ]
 
     @staticmethod
     def _normalize_class_name(name: str) -> tuple[str, str]:
@@ -675,32 +704,81 @@ class DatasetStore:
             raise ValueError("Class name must be 1 to 64 printable characters")
         return normalized, normalized.casefold()
 
-    def create_class(self, name: str) -> dict:
+    @staticmethod
+    def _normalize_class_color(color: str | None) -> str | None:
+        if color is None:
+            return None
+        if not isinstance(color, str) or re.fullmatch(
+            r"#[0-9A-Fa-f]{6}", color
+        ) is None:
+            raise ValueError("Class color must use the #RRGGBB format")
+        return color
+
+    def create_class(self, name: str, color: str | None = None) -> dict:
         normalized, name_key = self._normalize_class_name(name)
+        normalized_color = self._normalize_class_color(color)
         class_id = uuid.uuid4().hex
         try:
             with self._connection() as connection:
                 connection.execute(
-                    "INSERT INTO classes (id, name, name_key) VALUES (?, ?, ?)",
-                    (class_id, normalized, name_key),
+                    """
+                    INSERT INTO classes (id, name, name_key, color)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        class_id,
+                        normalized,
+                        name_key,
+                        normalized_color or DEFAULT_CLASS_COLOR,
+                    ),
                 )
         except sqlite3.IntegrityError as exc:
             raise DuplicateClassError("Class name already exists") from exc
-        return {"id": class_id, "name": normalized}
+        return {
+            "id": class_id,
+            "name": normalized,
+            "color": normalized_color or DEFAULT_CLASS_COLOR,
+            "count": 0,
+        }
 
-    def update_class(self, class_id: str, name: str) -> dict | None:
+    def update_class(
+        self,
+        class_id: str,
+        name: str,
+        color: str | None = None,
+    ) -> dict | None:
         normalized, name_key = self._normalize_class_name(name)
+        normalized_color = self._normalize_class_color(color)
         try:
             with self._connection() as connection:
                 cursor = connection.execute(
-                    "UPDATE classes SET name = ?, name_key = ? WHERE id = ?",
-                    (normalized, name_key, class_id),
+                    """
+                    UPDATE classes
+                    SET name = ?, name_key = ?, color = COALESCE(?, color)
+                    WHERE id = ?
+                    """,
+                    (normalized, name_key, normalized_color, class_id),
                 )
                 if cursor.rowcount == 0:
                     return None
+                row = connection.execute(
+                    """
+                    SELECT c.id, c.name, c.color, COUNT(a.id) AS count
+                    FROM classes c
+                    LEFT JOIN annotations a ON a.class_id = c.id
+                    WHERE c.id = ?
+                    GROUP BY c.id, c.name, c.color
+                    """,
+                    (class_id,),
+                ).fetchone()
         except sqlite3.IntegrityError as exc:
             raise DuplicateClassError("Class name already exists") from exc
-        return {"id": class_id, "name": normalized}
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "color": row["color"],
+            "count": row["count"],
+        }
 
     def delete_class(self, class_id: str) -> bool:
         with self._connection() as connection:
@@ -724,6 +802,10 @@ class DatasetStore:
                 )
                 """,
                 (updated_at, class_id, class_id),
+            )
+            connection.execute(
+                "DELETE FROM annotations WHERE class_id = ?",
+                (class_id,),
             )
             connection.execute("DELETE FROM classes WHERE id = ?", (class_id,))
         return True
@@ -773,6 +855,7 @@ class DatasetStore:
                 any(
                     isinstance(value, bool)
                     or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
                     for value in coordinates
                 )
                 or not (

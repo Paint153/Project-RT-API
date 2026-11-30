@@ -29,6 +29,7 @@ from dataset_store import (
     DatasetImageNotFoundError,
     DatasetImagesNotFoundError,
     DatasetStore,
+    DEFAULT_CLASS_COLOR,
     DuplicateClassError,
     InvalidDatasetAnnotationError,
     InspectionNotFoundError,
@@ -258,6 +259,7 @@ def serialize_dataset_image(image: dict, request: Request) -> dict:
 
 class DatasetClassPayload(BaseModel):
     name: str
+    color: StrictStr = DEFAULT_CLASS_COLOR
 
 
 class DatasetAnnotationPayload(BaseModel):
@@ -586,7 +588,7 @@ async def get_dataset_classes() -> dict:
 @app.post("/api/dataset/classes", status_code=201)
 async def create_dataset_class(payload: DatasetClassPayload) -> dict:
     try:
-        return dataset_store.create_class(payload.name)
+        return dataset_store.create_class(payload.name, payload.color)
     except DuplicateClassError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -598,8 +600,20 @@ async def update_dataset_class(
     class_id: str,
     payload: DatasetClassPayload,
 ) -> dict:
+    fields_set = getattr(payload, "model_fields_set", None)
+    if fields_set is None:
+        fields_set = payload.__fields_set__
+    color = (
+        payload.color
+        if "color" in fields_set
+        else None
+    )
     try:
-        updated = dataset_store.update_class(class_id, payload.name)
+        updated = dataset_store.update_class(
+            class_id,
+            payload.name,
+            color,
+        )
     except DuplicateClassError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:

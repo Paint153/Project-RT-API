@@ -208,9 +208,35 @@ them visible if the API returns an error. This deletes Gallery metadata, labels,
 and local image files; it does not delete images from Roboflow. The endpoint is
 restricted to loopback callers.
 
-To delete a class, send `DELETE /api/dataset/classes/{classId}`. The response is
-`{"deleted":"class-id"}`. Deleting a class also removes its labels from Gallery
-images; other labels on those images are retained.
+## Dataset classes
+
+`GET /api/dataset/classes` returns classes with their persistent color and the
+current number of bounding-box annotations:
+
+```json
+{
+  "items": [
+    {"id": "class-id", "name": "bumper_damage", "color": "#e54b43", "count": 145}
+  ]
+}
+```
+
+Create a class with `POST /api/dataset/classes` or rename/update it with
+`PUT /api/dataset/classes/{classId}`. Both accept `{"name":"...","color":"#RRGGBB"}`;
+`color` is optional for existing name-only callers. New classes default to
+`#e54b43`, while name-only updates preserve the current color. Colors must be
+six-digit hexadecimal values. Class names remain unique, and renaming preserves
+the class ID so existing annotations continue to reference the same class.
+The response includes `id`, `name`, `color`, and `count`.
+
+The SQLite schema adds `classes.color` during startup migration; existing
+classes receive the default color. Annotation counts are calculated from the
+`annotations` table, so they reflect annotation replacements and deletions
+without a separate counter to maintain.
+
+To delete a class, send `DELETE /api/dataset/classes/{classId}`. The response
+remains `{"deleted":"class-id"}`. Deleting a class transactionally removes its
+annotations and image labels; affected Gallery images retain any other labels.
 
 Run the API tests with:
 
