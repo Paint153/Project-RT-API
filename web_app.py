@@ -15,7 +15,7 @@ from typing import Literal
 import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictStr, validator
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,14 +24,18 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from detector import RTDETRDetector, Renderer
 from dataset_store import (
+    DatasetAnnotationConflictError,
     DatasetClassNotFoundError,
+    DatasetImageNotFoundError,
     DatasetImagesNotFoundError,
     DatasetStore,
     DuplicateClassError,
+    InvalidDatasetAnnotationError,
     InspectionNotFoundError,
     InvalidInspectionTransitionError,
     InvalidInspectionUpdateError,
     ImageStorageCleanupError,
+    NewDatasetAnnotation,
     NewImage,
 )
 from roboflow_client import (
@@ -254,6 +258,31 @@ def serialize_dataset_image(image: dict, request: Request) -> dict:
 
 class DatasetClassPayload(BaseModel):
     name: str
+
+
+class DatasetAnnotationPayload(BaseModel):
+    id: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+    classId: StrictStr = Field(min_length=1, max_length=64)
+    x: float = Field(ge=0, le=1, allow_inf_nan=False)
+    y: float = Field(ge=0, le=1, allow_inf_nan=False)
+    width: float = Field(gt=0, le=1, allow_inf_nan=False)
+    height: float = Field(gt=0, le=1, allow_inf_nan=False)
+
+    @validator("x", "y", "width", "height", pre=True)
+    def validate_numeric_coordinate(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Coordinates must be numbers")
+        return value
+
+    class Config:
+        extra = "forbid"
+
+
+class DatasetAnnotationsPayload(BaseModel):
+    annotations: list[DatasetAnnotationPayload]
+
+    class Config:
+        extra = "forbid"
 
 
 class RoboflowSessionPayload(BaseModel):
@@ -496,6 +525,57 @@ async def delete_dataset_images(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return {"deleted": deleted_ids, "count": len(deleted_ids)}
+
+
+@app.get("/api/dataset/images/{image_id}/annotations")
+async def get_dataset_image_annotations(image_id: str) -> dict:
+    try:
+        annotations = dataset_store.get_annotations(image_id)
+    except DatasetImageNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"annotations": annotations}
+
+
+@app.put("/api/dataset/images/{image_id}/annotations")
+async def replace_dataset_image_annotations(
+    image_id: str,
+    payload: DatasetAnnotationsPayload,
+) -> dict:
+    annotations = []
+    for annotation in payload.annotations:
+        if (
+            annotation.x + annotation.width > 1
+            or annotation.y + annotation.height > 1
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Annotation box must be within the image bounds",
+            )
+        annotations.append(
+            NewDatasetAnnotation(
+                id=annotation.id,
+                class_id=annotation.classId,
+                x=annotation.x,
+                y=annotation.y,
+                width=annotation.width,
+                height=annotation.height,
+            )
+        )
+
+    try:
+        saved_annotations = dataset_store.replace_annotations(
+            image_id,
+            annotations,
+        )
+    except DatasetImageNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DatasetClassNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DatasetAnnotationConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except InvalidDatasetAnnotationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"annotations": saved_annotations}
 
 
 @app.get("/api/dataset/classes")

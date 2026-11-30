@@ -30,11 +30,33 @@ class NewImage:
     source: str = "upload"
 
 
+@dataclass(frozen=True)
+class NewDatasetAnnotation:
+    class_id: str
+    x: float
+    y: float
+    width: float
+    height: float
+    id: str | None = None
+
+
 class DuplicateClassError(ValueError):
     pass
 
 
+class DatasetImageNotFoundError(LookupError):
+    pass
+
+
 class DatasetClassNotFoundError(LookupError):
+    pass
+
+
+class InvalidDatasetAnnotationError(ValueError):
+    pass
+
+
+class DatasetAnnotationConflictError(ValueError):
     pass
 
 
@@ -101,6 +123,17 @@ class DatasetStore:
                     class_id TEXT NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
                     PRIMARY KEY (image_id, class_id)
                 );
+                CREATE TABLE IF NOT EXISTS annotations (
+                    id TEXT PRIMARY KEY,
+                    image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+                    class_id TEXT NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+                    x REAL NOT NULL CHECK (x >= 0 AND x <= 1),
+                    y REAL NOT NULL CHECK (y >= 0 AND y <= 1),
+                    width REAL NOT NULL CHECK (width > 0 AND width <= 1),
+                    height REAL NOT NULL CHECK (height > 0 AND height <= 1),
+                    CHECK (x + width <= 1),
+                    CHECK (y + height <= 1)
+                );
                 CREATE TABLE IF NOT EXISTS roboflow_uploads (
                     image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
                     roboflow_image_id TEXT NOT NULL,
@@ -110,6 +143,10 @@ class DatasetStore:
                     ON images(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_image_labels_class
                     ON image_labels(class_id, image_id);
+                CREATE INDEX IF NOT EXISTS idx_annotations_image
+                    ON annotations(image_id);
+                CREATE INDEX IF NOT EXISTS idx_annotations_class
+                    ON annotations(class_id);
                 """
             )
             schema_version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -147,8 +184,8 @@ class DatasetStore:
                 ON inspection_history(time DESC, id DESC)
                 """
             )
-            if schema_version < 1:
-                connection.execute("PRAGMA user_version = 1")
+            if schema_version < 2:
+                connection.execute("PRAGMA user_version = 2")
 
     def create_inspection(
         self,
@@ -682,12 +719,164 @@ class DatasetStore:
                 SET updated_at = ?
                 WHERE id IN (
                     SELECT image_id FROM image_labels WHERE class_id = ?
+                ) OR id IN (
+                    SELECT image_id FROM annotations WHERE class_id = ?
                 )
                 """,
-                (updated_at, class_id),
+                (updated_at, class_id, class_id),
             )
             connection.execute("DELETE FROM classes WHERE id = ?", (class_id,))
         return True
+
+    def get_annotations(self, image_id: str) -> list[dict]:
+        with self._connection() as connection:
+            image = connection.execute(
+                "SELECT id FROM images WHERE id = ?",
+                (image_id,),
+            ).fetchone()
+            if image is None:
+                raise DatasetImageNotFoundError("Image not found")
+            rows = connection.execute(
+                """
+                SELECT id, class_id, x, y, width, height
+                FROM annotations
+                WHERE image_id = ?
+                ORDER BY rowid
+                """,
+                (image_id,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "classId": row["class_id"],
+                "x": row["x"],
+                "y": row["y"],
+                "width": row["width"],
+                "height": row["height"],
+            }
+            for row in rows
+        ]
+
+    def replace_annotations(
+        self,
+        image_id: str,
+        annotations: Sequence[NewDatasetAnnotation],
+    ) -> list[dict]:
+        for annotation in annotations:
+            coordinates = (
+                annotation.x,
+                annotation.y,
+                annotation.width,
+                annotation.height,
+            )
+            if (
+                any(
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    for value in coordinates
+                )
+                or not (
+                    0 <= annotation.x <= 1
+                    and 0 <= annotation.y <= 1
+                    and 0 < annotation.width <= 1
+                    and 0 < annotation.height <= 1
+                    and annotation.x + annotation.width <= 1
+                    and annotation.y + annotation.height <= 1
+                )
+            ):
+                raise InvalidDatasetAnnotationError(
+                    "Annotation coordinates must define a box within the image"
+                )
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            image = connection.execute(
+                "SELECT id FROM images WHERE id = ?",
+                (image_id,),
+            ).fetchone()
+            if image is None:
+                raise DatasetImageNotFoundError("Image not found")
+
+            class_ids = {annotation.class_id for annotation in annotations}
+            if class_ids:
+                placeholders = ",".join("?" for _ in class_ids)
+                existing_class_ids = {
+                    row["id"]
+                    for row in connection.execute(
+                        f"SELECT id FROM classes WHERE id IN ({placeholders})",
+                        list(class_ids),
+                    ).fetchall()
+                }
+                if existing_class_ids != class_ids:
+                    raise DatasetClassNotFoundError("Class not found")
+
+            provided_ids = [
+                annotation.id for annotation in annotations if annotation.id
+            ]
+            if len(provided_ids) != len(set(provided_ids)):
+                raise InvalidDatasetAnnotationError(
+                    "Annotation IDs must be unique"
+                )
+            if provided_ids:
+                placeholders = ",".join("?" for _ in provided_ids)
+                conflicting_id = connection.execute(
+                    f"""
+                    SELECT id FROM annotations
+                    WHERE id IN ({placeholders}) AND image_id != ?
+                    LIMIT 1
+                    """,
+                    [*provided_ids, image_id],
+                ).fetchone()
+                if conflicting_id is not None:
+                    raise DatasetAnnotationConflictError(
+                        "Annotation ID already belongs to another image"
+                    )
+
+            connection.execute(
+                "DELETE FROM annotations WHERE image_id = ?",
+                (image_id,),
+            )
+            saved_annotations = [
+                {
+                    "id": annotation.id or uuid.uuid4().hex,
+                    "image_id": image_id,
+                    "class_id": annotation.class_id,
+                    "x": annotation.x,
+                    "y": annotation.y,
+                    "width": annotation.width,
+                    "height": annotation.height,
+                }
+                for annotation in annotations
+            ]
+            connection.executemany(
+                """
+                INSERT INTO annotations (
+                    id, image_id, class_id, x, y, width, height
+                ) VALUES (
+                    :id, :image_id, :class_id, :x, :y, :width, :height
+                )
+                """,
+                saved_annotations,
+            )
+            connection.execute(
+                "UPDATE images SET updated_at = ? WHERE id = ?",
+                (
+                    datetime.now().astimezone().isoformat(timespec="microseconds"),
+                    image_id,
+                ),
+            )
+
+        return [
+            {
+                "id": row["id"],
+                "classId": row["class_id"],
+                "x": row["x"],
+                "y": row["y"],
+                "width": row["width"],
+                "height": row["height"],
+            }
+            for row in saved_annotations
+        ]
 
     def add_label(self, image_id: str, class_id: str) -> None:
         with self._connection() as connection:

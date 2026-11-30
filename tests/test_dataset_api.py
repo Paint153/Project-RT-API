@@ -152,6 +152,105 @@ class DatasetApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
         self.assertEqual(list(self.store.storage_directory.iterdir()), [])
 
+    def test_image_annotations_can_be_read_saved_and_replaced(self) -> None:
+        image = self.upload_batch(["annotated.png"])[0]
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "bumper_damage"},
+        ).json()
+        endpoint = f"/api/dataset/images/{image['id']}/annotations"
+        annotation = {
+            "id": "front-box",
+            "classId": dataset_class["id"],
+            "x": 0.1,
+            "y": 0.2,
+            "width": 0.3,
+            "height": 0.4,
+        }
+
+        self.assertEqual(self.client.get(endpoint).json(), {"annotations": []})
+        saved = self.client.put(endpoint, json={"annotations": [annotation]})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json(), {"annotations": [annotation]})
+        self.assertEqual(self.client.get(endpoint).json(), saved.json())
+
+        replacement = {
+            "classId": dataset_class["id"],
+            "x": 0.5,
+            "y": 0.5,
+            "width": 0.25,
+            "height": 0.25,
+        }
+        replaced = self.client.put(endpoint, json={"annotations": [replacement]})
+        self.assertEqual(replaced.status_code, 200, replaced.text)
+        self.assertEqual(
+            replaced.json()["annotations"][0],
+            {"id": replaced.json()["annotations"][0]["id"], **replacement},
+        )
+        self.assertEqual(self.client.get(endpoint).json(), replaced.json())
+
+        cleared = self.client.put(endpoint, json={"annotations": []})
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertEqual(cleared.json(), {"annotations": []})
+        self.assertEqual(self.client.get(endpoint).json(), {"annotations": []})
+
+    def test_annotations_reject_missing_image_class_and_invalid_boxes(self) -> None:
+        image = self.upload_batch(["annotated.png"])[0]
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "bumper_damage"},
+        ).json()
+        endpoint = f"/api/dataset/images/{image['id']}/annotations"
+        valid = {
+            "classId": dataset_class["id"],
+            "x": 0.1,
+            "y": 0.2,
+            "width": 0.3,
+            "height": 0.4,
+        }
+        saved = self.client.put(endpoint, json={"annotations": [valid]})
+        self.assertEqual(saved.status_code, 200, saved.text)
+
+        missing_image = self.client.get(
+            "/api/dataset/images/missing-image/annotations"
+        )
+        self.assertEqual(missing_image.status_code, 404)
+        missing_image_put = self.client.put(
+            "/api/dataset/images/missing-image/annotations",
+            json={"annotations": [valid]},
+        )
+        self.assertEqual(missing_image_put.status_code, 404)
+
+        missing_class = dict(valid, classId="missing-class")
+        missing_class_response = self.client.put(
+            endpoint,
+            json={"annotations": [missing_class]},
+        )
+        self.assertEqual(missing_class_response.status_code, 404)
+        self.assertEqual(self.client.get(endpoint).json(), saved.json())
+
+        invalid_boxes = [
+            dict(valid, x=-0.1),
+            dict(valid, y=1.1),
+            dict(valid, width=0),
+            dict(valid, height=-0.1),
+            dict(valid, x=0.8, width=0.3),
+            dict(valid, y=0.8, height=0.3),
+            dict(valid, x=True),
+            dict(valid, x="0.1"),
+        ]
+        for invalid_box in invalid_boxes:
+            with self.subTest(box=invalid_box):
+                response = self.client.put(
+                    endpoint,
+                    json={"annotations": [invalid_box]},
+                )
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(self.client.get(endpoint).json(), saved.json())
+
+        malformed = self.client.put(endpoint, json={"annotations": [{"x": 0.1}]})
+        self.assertEqual(malformed.status_code, 422)
+
     def test_delete_removes_selected_gallery_image_and_local_metadata(self) -> None:
         images = self.upload_batch()
         image_id = images[0]["id"]
@@ -163,6 +262,21 @@ class DatasetApiTests(unittest.TestCase):
             json={"name": "bumper_damage"},
         ).json()["id"]
         self.store.add_label(image_id, class_id)
+        saved_annotations = self.client.put(
+            f"/api/dataset/images/{image_id}/annotations",
+            json={
+                "annotations": [
+                    {
+                        "classId": class_id,
+                        "x": 0.1,
+                        "y": 0.1,
+                        "width": 0.2,
+                        "height": 0.2,
+                    }
+                ]
+            },
+        )
+        self.assertEqual(saved_annotations.status_code, 200, saved_annotations.text)
         self.store.mark_roboflow_uploaded(image_id, "remote-image-id")
 
         response = self.client.request(
@@ -175,6 +289,12 @@ class DatasetApiTests(unittest.TestCase):
         self.assertEqual(response.json(), {"deleted": [image_id], "count": 1})
         self.assertFalse(stored_path.exists())
         self.assertEqual(self.client.get(images[0]["imageUrl"]).status_code, 404)
+        self.assertEqual(
+            self.client.get(
+                f"/api/dataset/images/{image_id}/annotations"
+            ).status_code,
+            404,
+        )
         self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 1)
         self.assertEqual(self.store.roboflow_uploads([image_id]), {})
 
@@ -310,6 +430,23 @@ class DatasetApiTests(unittest.TestCase):
         self.store.add_label(images[0]["id"], removable_class["id"])
         self.store.add_label(images[0]["id"], remaining_class["id"])
         self.store.add_label(images[1]["id"], removable_class["id"])
+        self.assertEqual(
+            self.client.put(
+                f"/api/dataset/images/{images[0]['id']}/annotations",
+                json={
+                    "annotations": [
+                        {
+                            "classId": removable_class["id"],
+                            "x": 0.1,
+                            "y": 0.1,
+                            "width": 0.2,
+                            "height": 0.2,
+                        }
+                    ]
+                },
+            ).status_code,
+            200,
+        )
 
         deleted = self.client.delete(
             f"/api/dataset/classes/{removable_class['id']}"
@@ -327,6 +464,12 @@ class DatasetApiTests(unittest.TestCase):
         self.assertEqual(
             self.client.get("/api/dataset/classes").json()["items"],
             [remaining_class],
+        )
+        self.assertEqual(
+            self.client.get(
+                f"/api/dataset/images/{images[0]['id']}/annotations"
+            ).json(),
+            {"annotations": []},
         )
 
         missing = self.client.delete("/api/dataset/classes/not-found")

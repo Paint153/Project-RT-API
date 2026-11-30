@@ -142,6 +142,57 @@ There is no `frontend/` directory in this workspace, so the Dashboard UI must
 call `GET /api/dashboard/summary` and render the response above. It should treat
 `reviewOutcome: null` as unknown/not yet reviewed, not as a negative result.
 
+## Local image annotations
+
+The local API stores bounding-box annotations in SQLite; these endpoints do not
+call Roboflow. Coordinates are normalized to the image dimensions, with the
+top-left corner as `(x, y)`. Width and height must be greater than zero, and
+the complete box must stay inside the image. Every annotation references an
+existing dataset class.
+
+`GET /api/dataset/images/{imageId}/annotations` returns:
+
+```json
+{
+  "annotations": [
+    {
+      "id": "annotation-id",
+      "classId": "class-id",
+      "x": 0.1,
+      "y": 0.2,
+      "width": 0.3,
+      "height": 0.4
+    }
+  ]
+}
+```
+
+Replace the complete annotation set with
+`PUT /api/dataset/images/{imageId}/annotations`:
+
+```json
+{
+  "annotations": [
+    {
+      "classId": "class-id",
+      "x": 0.1,
+      "y": 0.2,
+      "width": 0.3,
+      "height": 0.4
+    }
+  ]
+}
+```
+
+The API generates an `id` when one is omitted. A supplied `id` is preserved
+and must be globally unique. A collision returns `409`. The response has the
+same `{"annotations":[...]}` shape as GET. Send `{"annotations":[]}` to remove
+all annotations from the image. Replacements are atomic; invalid boxes,
+unknown images, and unknown classes return `422`, `404`, and `404`,
+respectively, in the existing `{"detail":"..."}` error format. Annotations
+are stored in the `annotations` SQLite table and are deleted automatically
+when their image or class is deleted.
+
 To delete images from the local Gallery, the frontend can send:
 
 ```http
