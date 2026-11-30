@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -294,6 +296,12 @@ class WebAppTests(unittest.TestCase):
 
         self.assertEqual(deleted.status_code, 200, deleted.text)
         self.assertFalse(stored_path.exists())
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            deleted_at = connection.execute(
+                "SELECT deleted_at FROM images WHERE id = ?",
+                (image_id,),
+            ).fetchone()[0]
+        self.assertIsNotNone(deleted_at)
         self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
         self.assertEqual(
             self.client.get("/api/dataset/images?source=feedback").json()["total"],
@@ -320,6 +328,14 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(repeated_delete.status_code, 200, repeated_delete.text)
         self.assertEqual(repeated_delete.json(), {"deleted": [image_id], "count": 1})
         self.assertFalse(stored_path.exists())
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT deleted_at FROM images WHERE id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                deleted_at,
+            )
 
         history_item = next(
             item
@@ -338,6 +354,11 @@ class WebAppTests(unittest.TestCase):
         self.assertIsNone(detail.json()["imageUrl"])
         self.assertIsNone(detail.json()["image"]["imageUrl"])
         self.assertEqual(detail.json()["objects"], reviewed.json()["objects"])
+        self.assertEqual(detail.json()["reviewedAt"], reviewed.json()["reviewedAt"])
+        self.assertEqual(
+            detail.json()["feedbackExportedAt"],
+            exported.json()["exportedAt"],
+        )
         self.assertEqual(
             [item["status"] for item in detail.json()["objects"]],
             ["accepted", "rejected"],
@@ -347,7 +368,10 @@ class WebAppTests(unittest.TestCase):
             f"/api/detections/{detection_id}/export-feedback"
         )
         self.assertEqual(deleted_export.status_code, 409)
-        self.assertIn("image has been deleted", deleted_export.json()["detail"])
+        self.assertEqual(
+            deleted_export.json()["detail"],
+            "Cannot export feedback because the source image has been deleted",
+        )
 
     def test_detection_review_validates_references_and_corrected_boxes(self) -> None:
         car_class = self.client.post(

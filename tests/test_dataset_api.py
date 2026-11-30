@@ -521,6 +521,40 @@ class DatasetApiTests(unittest.TestCase):
                 "INSERT INTO classes (id, name, name_key) VALUES (?, ?, ?)",
                 ("legacy-class", "legacy", "legacy"),
             )
+            connection.execute(
+                """
+                CREATE TABLE images (
+                    id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    storage_name TEXT NOT NULL UNIQUE,
+                    content_type TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO images (
+                    id, filename, storage_name, content_type, width, height,
+                    source, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "legacy-image",
+                    "legacy.png",
+                    "legacy.png",
+                    "image/png",
+                    18,
+                    12,
+                    "upload",
+                    "2024-01-01T00:00:00+00:00",
+                    None,
+                ),
+            )
             connection.execute("PRAGMA user_version = 2")
             connection.commit()
         finally:
@@ -555,6 +589,16 @@ class DatasetApiTests(unittest.TestCase):
                     row[1]
                     for row in connection.execute("PRAGMA table_info(images)")
                 },
+            )
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT id, filename, storage_name, deleted_at
+                    FROM images
+                    WHERE id = 'legacy-image'
+                    """
+                ).fetchone(),
+                ("legacy-image", "legacy.png", "legacy.png", None),
             )
         finally:
             connection.close()
