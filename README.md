@@ -29,10 +29,11 @@ The API documentation is at `http://127.0.0.1:8000/docs`.
 
 ## Chatbot knowledge preparation
 
-The initial Thai-language assistant knowledge source, project-specific Q&A
-examples, live read-only API sources, and safety/deployment constraints are
-documented in [`docs/chatbot-knowledge.md`](docs/chatbot-knowledge.md). An AI
-provider has not been selected or connected.
+The Thai-language assistant knowledge source covers Web/API and Desktop
+workflows, project-specific Q&A examples, live read-only API sources, and
+safety/deployment constraints in
+[`docs/chatbot-knowledge.md`](docs/chatbot-knowledge.md). An AI provider has
+not been connected.
 
 The separate static frontend is in `frontend/`. Run it in another terminal:
 
