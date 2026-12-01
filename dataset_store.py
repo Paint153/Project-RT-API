@@ -112,10 +112,6 @@ class DatasetImagesNotFoundError(LookupError):
     pass
 
 
-class ImageStorageCleanupError(RuntimeError):
-    pass
-
-
 class InspectionNotFoundError(LookupError):
     pass
 
@@ -1456,65 +1452,36 @@ class DatasetStore:
         return images[0] if images else None
 
     def delete_images(self, image_ids: Sequence[str]) -> list[str]:
-        staged_files: list[tuple[Path, Path]] = []
         placeholders = ",".join("?" for _ in image_ids)
 
-        try:
-            with self._connection() as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                rows = connection.execute(
-                    f"""
-                    SELECT id, storage_name
-                    FROM images
-                    WHERE id IN ({placeholders})
-                    """,
-                    list(image_ids),
-                ).fetchall()
-                if len(rows) != len(image_ids):
-                    raise DatasetImagesNotFoundError(
-                        "One or more image IDs do not exist"
-                    )
-                for row in rows:
-                    image_path = self.image_path(row["storage_name"])
-                    if not image_path.is_file():
-                        continue
-                    staged_path = image_path.with_name(
-                        f".{image_path.name}.{uuid.uuid4().hex}.deleting"
-                    )
-                    image_path.replace(staged_path)
-                    staged_files.append((staged_path, image_path))
-
-                connection.execute(
-                    f"""
-                    UPDATE images
-                    SET deleted_at = COALESCE(deleted_at, ?)
-                    WHERE id IN ({placeholders})
-                    """,
-                    [
-                        datetime.now().astimezone().isoformat(
-                            timespec="microseconds"
-                        ),
-                        *image_ids,
-                    ],
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                f"""
+                SELECT id
+                FROM images
+                WHERE id IN ({placeholders})
+                """,
+                list(image_ids),
+            ).fetchall()
+            if len(rows) != len(image_ids):
+                raise DatasetImagesNotFoundError(
+                    "One or more image IDs do not exist"
                 )
-        except Exception:
-            for staged_path, image_path in reversed(staged_files):
-                if staged_path.exists():
-                    try:
-                        staged_path.replace(image_path)
-                    except OSError as exc:
-                        raise ImageStorageCleanupError(
-                            "Could not restore image storage after a failed deletion"
-                        ) from exc
-            raise
 
-        for staged_path, _ in staged_files:
-            try:
-                staged_path.unlink()
-            except OSError as exc:
-                raise ImageStorageCleanupError(
-                    "Gallery records were deleted, but stored files could not be removed"
-                ) from exc
+            connection.execute(
+                f"""
+                UPDATE images
+                SET deleted_at = COALESCE(deleted_at, ?)
+                WHERE id IN ({placeholders})
+                """,
+                [
+                    datetime.now().astimezone().isoformat(
+                        timespec="microseconds"
+                    ),
+                    *image_ids,
+                ],
+            )
         return list(image_ids)
 
     def image_path(self, storage_name: str) -> Path:

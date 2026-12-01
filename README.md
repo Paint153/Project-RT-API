@@ -190,8 +190,9 @@ Repeating the export reuses the same image and stable object/annotation IDs.
 Exporting while objects remain pending returns `409`. Images linked to detection
 history can be deleted from the Dataset with `DELETE /api/dataset/images`.
 Deletion preserves the detection, object bounding boxes, and review decisions,
-but removes the original image file. The image is tombstoned in SQLite and is
-excluded from Dataset listings and class annotation counts.
+and only sets `images.deleted_at`. The database row, local image file, labels,
+and annotations remain stored; the image is excluded from Dataset listings and
+class annotation counts.
 `GET /api/history` keeps the record and adds `imageDeleted: true` with
 `thumbnailUrl: null`. `GET /api/detections/{detectionId}` remains `200` and
 returns the original `objects`/`detections` and review fields, with
@@ -323,9 +324,10 @@ Content-Type: application/json
 
 On success, the API returns `{"deleted":[...],"count":2}`. The frontend should
 remove those cards or reload the Gallery after a successful response, and keep
-them visible if the API returns an error. This tombstones the selected images
-and removes their local image files without deleting linked detection history
-or review data. The endpoint is restricted to loopback callers.
+them visible if the API returns an error. This soft-deletes the selected images
+by setting `deleted_at`; image rows, local image files, labels, and annotations
+are retained. Deleted images are excluded from Gallery listings. The endpoint
+is restricted to loopback callers.
 
 ## Dataset classes
 

@@ -4,6 +4,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -251,7 +252,7 @@ class DatasetApiTests(unittest.TestCase):
         malformed = self.client.put(endpoint, json={"annotations": [{"x": 0.1}]})
         self.assertEqual(malformed.status_code, 422)
 
-    def test_delete_removes_selected_gallery_image_and_local_metadata(self) -> None:
+    def test_delete_soft_deletes_selected_image_and_keeps_stored_data(self) -> None:
         images = self.upload_batch()
         image_id = images[0]["id"]
         stored_path = self.store.image_path(
@@ -277,6 +278,27 @@ class DatasetApiTests(unittest.TestCase):
             },
         )
         self.assertEqual(saved_annotations.status_code, 200, saved_annotations.text)
+        preflight = self.client.options(
+            "/api/dataset/images",
+            headers={
+                "Origin": "http://localhost:5500",
+                "Access-Control-Request-Method": "DELETE",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertEqual(preflight.status_code, 200, preflight.text)
+        self.assertEqual(
+            preflight.headers["access-control-allow-origin"],
+            "http://localhost:5500",
+        )
+        self.assertIn(
+            "DELETE",
+            preflight.headers["access-control-allow-methods"],
+        )
+        self.assertIn(
+            "content-type",
+            preflight.headers["access-control-allow-headers"].lower(),
+        )
         response = self.client.request(
             "DELETE",
             "/api/dataset/images",
@@ -285,7 +307,7 @@ class DatasetApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"deleted": [image_id], "count": 1})
-        self.assertFalse(stored_path.exists())
+        self.assertTrue(stored_path.exists())
         self.assertEqual(self.client.get(images[0]["imageUrl"]).status_code, 404)
         self.assertEqual(
             self.client.get(
@@ -293,7 +315,71 @@ class DatasetApiTests(unittest.TestCase):
             ).status_code,
             404,
         )
-        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 1)
+        gallery = self.client.get("/api/dataset/images").json()
+        self.assertEqual(gallery["total"], 1)
+        self.assertNotIn(image_id, {item["id"] for item in gallery["items"]})
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM images WHERE id = ? AND deleted_at IS NOT NULL",
+                    (image_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM image_labels WHERE image_id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM annotations WHERE image_id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_delete_database_error_does_not_partially_soft_delete(self) -> None:
+        images = self.upload_batch()
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            connection.execute(
+                """
+                CREATE TRIGGER reject_image_soft_delete
+                BEFORE UPDATE OF deleted_at ON images
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated database failure');
+                END
+                """
+            )
+            connection.commit()
+
+        with TestClient(
+            web_app.app,
+            client=("127.0.0.1", 50000),
+            raise_server_exceptions=False,
+        ) as error_client:
+            response = error_client.request(
+                "DELETE",
+                "/api/dataset/images",
+                json={"imageIds": [image["id"] for image in images]},
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            response.json(),
+            {"detail": "Could not delete dataset images"},
+        )
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM images WHERE deleted_at IS NOT NULL"
+                ).fetchone()[0],
+                0,
+            )
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 2)
+
     def test_delete_rejects_empty_duplicate_and_missing_ids_without_partial_delete(self) -> None:
         images = self.upload_batch()
 
@@ -303,6 +389,13 @@ class DatasetApiTests(unittest.TestCase):
             json={"imageIds": []},
         )
         self.assertEqual(empty.status_code, 422)
+
+        invalid = self.client.request(
+            "DELETE",
+            "/api/dataset/images",
+            json={"imageIds": [" "]},
+        )
+        self.assertEqual(invalid.status_code, 422)
 
         duplicate = self.client.request(
             "DELETE",

@@ -523,7 +523,7 @@ class WebAppTests(unittest.TestCase):
             )
 
         self.assertEqual(deleted.status_code, 200, deleted.text)
-        self.assertFalse(stored_path.exists())
+        self.assertTrue(stored_path.exists())
         with closing(sqlite3.connect(self.store.database_path)) as connection:
             deleted_at = connection.execute(
                 "SELECT deleted_at FROM images WHERE id = ?",
@@ -555,7 +555,7 @@ class WebAppTests(unittest.TestCase):
             )
         self.assertEqual(repeated_delete.status_code, 200, repeated_delete.text)
         self.assertEqual(repeated_delete.json(), {"deleted": [image_id], "count": 1})
-        self.assertFalse(stored_path.exists())
+        self.assertTrue(stored_path.exists())
         with closing(sqlite3.connect(self.store.database_path)) as connection:
             self.assertEqual(
                 connection.execute(

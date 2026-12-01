@@ -4,6 +4,7 @@ import ipaddress
 import logging
 import math
 import os
+import sqlite3
 import uuid
 from collections import deque
 from datetime import datetime
@@ -37,7 +38,6 @@ from dataset_store import (
     InspectionNotFoundError,
     InvalidInspectionTransitionError,
     InvalidInspectionUpdateError,
-    ImageStorageCleanupError,
     NewDatasetAnnotation,
     NewDetectionObject,
     NewImage,
@@ -773,9 +773,12 @@ async def delete_dataset_images(
         deleted_ids = dataset_store.delete_images(image_ids)
     except DatasetImagesNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ImageStorageCleanupError as exc:
-        logger.exception("Dataset images were not fully removed from storage")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        logger.exception("Could not soft-delete dataset images")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not delete dataset images",
+        ) from exc
 
     return {"deleted": deleted_ids, "count": len(deleted_ids)}
 
