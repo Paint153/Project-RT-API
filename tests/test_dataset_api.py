@@ -359,6 +359,23 @@ class DatasetApiTests(unittest.TestCase):
         self.store.add_label(uploaded[0]["id"], bumper_class["id"])
         self.store.add_label(uploaded[1]["id"], glass_class["id"])
         self.store.add_label(feedback["id"], bumper_class["id"])
+        self.assertEqual(
+            self.client.put(
+                f"/api/dataset/images/{uploaded[2]['id']}/annotations",
+                json={
+                    "annotations": [
+                        {
+                            "classId": bumper_class["id"],
+                            "x": 0.1,
+                            "y": 0.2,
+                            "width": 0.3,
+                            "height": 0.4,
+                        }
+                    ]
+                },
+            ).status_code,
+            200,
+        )
 
         search = self.client.get("/api/dataset/images?search=CAR")
         self.assertEqual(search.status_code, 200)
@@ -374,8 +391,11 @@ class DatasetApiTests(unittest.TestCase):
         class_only = self.client.get(
             f"/api/dataset/images?classId={bumper_class['id']}"
         )
-        self.assertEqual(class_only.json()["total"], 2)
-        self.assertEqual(class_only.json()["items"][0]["labels"], ["bumper_damage"])
+        self.assertEqual(class_only.json()["total"], 3)
+        self.assertEqual(
+            {item["id"] for item in class_only.json()["items"]},
+            {uploaded[0]["id"], uploaded[2]["id"], feedback["id"]},
+        )
 
         paged = self.client.get("/api/dataset/images?limit=2&offset=1")
         self.assertEqual(paged.json()["total"], 4)

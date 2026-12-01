@@ -1341,13 +1341,19 @@ class DatasetStore:
         if class_id:
             clauses.append(
                 """
-                EXISTS (
-                    SELECT 1 FROM image_labels il
-                    WHERE il.image_id = i.id AND il.class_id = ?
+                (
+                    EXISTS (
+                        SELECT 1 FROM image_labels il
+                        WHERE il.image_id = i.id AND il.class_id = ?
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM annotations a
+                        WHERE a.image_id = i.id AND a.class_id = ?
+                    )
                 )
                 """
             )
-            parameters.append(class_id)
+            parameters.extend((class_id, class_id))
 
         where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connection() as connection:
