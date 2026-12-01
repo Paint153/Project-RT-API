@@ -635,6 +635,30 @@ class DatasetStore:
             raise RuntimeError("Detection result was not saved")
         return result
 
+    def delete_detection_result(self, detection_id: str) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            result = connection.execute(
+                "SELECT image_id FROM detection_results WHERE id = ?",
+                (detection_id,),
+            ).fetchone()
+            if result is None:
+                raise DetectionResultNotFoundError("Detection result not found")
+
+            image_id = result["image_id"]
+            connection.execute(
+                "DELETE FROM annotations WHERE image_id = ?",
+                (image_id,),
+            )
+            connection.execute(
+                "DELETE FROM image_labels WHERE image_id = ?",
+                (image_id,),
+            )
+            connection.execute(
+                "DELETE FROM inspection_history WHERE id = ?",
+                (detection_id,),
+            )
+
     def get_detection_result(self, detection_id: str) -> dict | None:
         with self._connection() as connection:
             result_row = connection.execute(

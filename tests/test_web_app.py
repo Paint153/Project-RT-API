@@ -158,6 +158,234 @@ class WebAppTests(unittest.TestCase):
             "pending",
         )
 
+    def test_delete_detection_task_removes_linked_labels_and_annotations(self) -> None:
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "car"},
+        ).json()
+        detected = self.client.post(
+            "/api/detect/upload",
+            files={"file": ("keep-image.png", image_bytes(), "image/png")},
+        ).json()
+        detection_id = detected["detectionId"]
+        image_id = detected["image"]["id"]
+        annotation = {
+            "classId": dataset_class["id"],
+            "x": 0.1,
+            "y": 0.1,
+            "width": 0.3,
+            "height": 0.3,
+        }
+        saved_annotations = self.client.put(
+            f"/api/dataset/images/{image_id}/annotations",
+            json={"annotations": [annotation]},
+        )
+        self.assertEqual(saved_annotations.status_code, 200, saved_annotations.text)
+        self.store.add_label(image_id, dataset_class["id"])
+
+        review = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {
+                        "id": detected["objects"][0]["id"],
+                        "status": "accepted",
+                        "classId": dataset_class["id"],
+                    }
+                ]
+            },
+        )
+        self.assertEqual(review.status_code, 200, review.text)
+
+        image = self.store.get_image(image_id)
+        stored_path = self.store.image_path(image["storage_name"])
+        self.assertTrue(stored_path.is_file())
+
+        preflight = self.client.options(
+            f"/api/detections/{detection_id}",
+            headers={
+                "Origin": "http://localhost:5500",
+                "Access-Control-Request-Method": "DELETE",
+            },
+        )
+        self.assertEqual(preflight.status_code, 200, preflight.text)
+        self.assertIn(
+            "DELETE",
+            preflight.headers["access-control-allow-methods"],
+        )
+
+        deleted = self.client.delete(f"/api/detections/{detection_id}")
+        self.assertEqual(deleted.status_code, 204)
+        self.assertEqual(deleted.content, b"")
+        self.assertEqual(
+            self.client.get(f"/api/detections/{detection_id}").status_code,
+            404,
+        )
+        self.assertNotIn(
+            detection_id,
+            {
+                item["id"]
+                for item in self.client.get("/api/history").json()["items"]
+            },
+        )
+
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM inspection_history WHERE id = ?",
+                    (detection_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM detection_results WHERE id = ?",
+                    (detection_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM detection_objects WHERE detection_id = ?",
+                    (detection_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM images WHERE id = ? AND deleted_at IS NULL",
+                    (image_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM annotations WHERE image_id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM image_labels WHERE image_id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                0,
+            )
+
+        self.assertTrue(stored_path.is_file())
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 1)
+        self.assertEqual(
+            self.client.get(
+                f"/api/dataset/images/{image_id}/annotations"
+            ).json()["annotations"],
+            [],
+        )
+        self.assertEqual(
+            self.client.get("/api/dataset/classes").json()["items"][0]["id"],
+            dataset_class["id"],
+        )
+
+    def test_delete_detection_task_returns_404_for_missing_task(self) -> None:
+        self.store.create_inspection(
+            inspection_id="legacy-task",
+            time=datetime.now().astimezone().isoformat(timespec="seconds"),
+            channel="upload",
+            source="legacy.png",
+            cars=0,
+            confidences=[],
+            legacy_status="Ready",
+            status="pending",
+        )
+
+        response = self.client.delete("/api/detections/legacy-task")
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {"detail": "Detection result not found"})
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM inspection_history WHERE id = ?",
+                    ("legacy-task",),
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_delete_detection_task_returns_500_and_rolls_back_on_database_error(self) -> None:
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "car"},
+        ).json()
+        detected = self.client.post(
+            "/api/detect/upload",
+            files={"file": ("db-error.png", image_bytes(), "image/png")},
+        ).json()
+        detection_id = detected["detectionId"]
+        image_id = detected["image"]["id"]
+        self.client.put(
+            f"/api/dataset/images/{image_id}/annotations",
+            json={
+                "annotations": [
+                    {
+                        "classId": dataset_class["id"],
+                        "x": 0.1,
+                        "y": 0.1,
+                        "width": 0.3,
+                        "height": 0.3,
+                    }
+                ]
+            },
+        )
+        self.store.add_label(image_id, dataset_class["id"])
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            connection.execute(
+                """
+                CREATE TRIGGER reject_detection_task_delete
+                BEFORE DELETE ON inspection_history
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated database failure');
+                END
+                """
+            )
+            connection.commit()
+
+        with TestClient(
+            web_app.app,
+            raise_server_exceptions=False,
+        ) as error_client:
+            response = error_client.delete(
+                f"/api/detections/{detection_id}"
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {"detail": "Internal server error"})
+        self.assertEqual(
+            self.client.get(f"/api/detections/{detection_id}").status_code,
+            200,
+        )
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM detection_objects WHERE detection_id = ?",
+                    (detection_id,),
+                ).fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM annotations WHERE image_id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM image_labels WHERE image_id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                1,
+            )
+
     def test_detection_review_and_feedback_export_are_persistent_and_idempotent(self) -> None:
         dataset_class = self.client.post(
             "/api/dataset/classes",

@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, StrictStr, validator
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from detector import RTDETRDetector, Renderer
 from dataset_store import (
@@ -566,6 +566,15 @@ async def get_detection_result(
     if result is None:
         raise HTTPException(status_code=404, detail="Detection result not found")
     return serialize_detection_result(result, request)
+
+
+@app.delete("/api/detections/{detection_id}", status_code=204)
+async def delete_detection_task(detection_id: str) -> Response:
+    try:
+        dataset_store.delete_detection_result(detection_id)
+    except DetectionResultNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return Response(status_code=204)
 
 
 @app.put("/api/detections/{detection_id}/review")

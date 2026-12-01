@@ -162,6 +162,12 @@ per-object decisions with `PUT /api/detections/{detectionId}/review`:
 }
 ```
 
+Discard a detection task with `DELETE /api/detections/{detectionId}`. It returns
+`204 No Content` when deleted and `404` when no detection task exists. The task,
+inspection history, detected objects, and review data are removed transactionally.
+Annotations and image labels linked to the task's source image are removed in
+the same transaction. The source image, its image file, and Dataset classes remain.
+
 The review request updates only the listed objects; omitted objects keep their
 current state, and omitted fields on a listed object retain their current
 values. Review statuses are `pending`, `accepted`, `rejected`, and
