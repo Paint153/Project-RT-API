@@ -56,23 +56,10 @@ The Dataset Gallery uses a local SQLite database and image files. By default
 they are stored under `data/` (ignored by Git). Override `DATA_DIRECTORY`, or
 set `DATASET_DB_PATH` and `DATASET_STORAGE_DIR` independently.
 
-To send Gallery images to Roboflow, configure these environment variables
-before starting the API:
-
-```powershell
-$env:ROBOFLOW_API_KEY = "your-server-side-api-key"
-$env:ROBOFLOW_WORKSPACE = "your-workspace-slug"
-$env:ROBOFLOW_PROJECT = "your-project-slug"
-$env:ROBOFLOW_TIMEOUT_SECONDS = "20"
-```
-
-The API key is sent only from the backend using Roboflow's bearer-authenticated
-image upload API ([Roboflow image upload docs](https://docs.roboflow.com/datasets/manage/manage-images)).
-The Roboflow import endpoint accepts loopback clients only. The local Gallery
-is single-user because this project has no login or per-user ownership system;
-only IDs present in its local store can be selected. Keep the API bound to
-localhost unless an authentication layer is added. Batch Gallery uploads allow
-up to 50 images, 20 MB per image, and 100 MB total.
+The local Gallery is single-user because this project has no login or per-user
+ownership system. Keep the API bound to localhost unless an authentication
+layer is added. Batch Gallery uploads allow up to 50 images, 20 MB per image,
+and 100 MB total.
 
 To upload images directly into a class, send the images as repeated `files`
 multipart fields and include that class's ID in a `classId` field:
@@ -198,7 +185,7 @@ Exporting while objects remain pending returns `409`. Images linked to detection
 history can be deleted from the Dataset with `DELETE /api/dataset/images`.
 Deletion preserves the detection, object bounding boxes, and review decisions,
 but removes the original image file. The image is tombstoned in SQLite and is
-excluded from Dataset listings, class annotation counts, and Roboflow imports.
+excluded from Dataset listings and class annotation counts.
 `GET /api/history` keeps the record and adds `imageDeleted: true` with
 `thumbnailUrl: null`. `GET /api/detections/{detectionId}` remains `200` and
 returns the original `objects`/`detections` and review fields, with
@@ -269,8 +256,8 @@ call `GET /api/dashboard/summary` and render the response above. It should treat
 
 ## Local image annotations
 
-The local API stores bounding-box annotations in SQLite; these endpoints do not
-call Roboflow. Coordinates are normalized to the image dimensions, with the
+The local API stores bounding-box annotations in SQLite. Coordinates are
+normalized to the image dimensions, with the
 top-left corner as `(x, y)`. Width and height must be greater than zero, and
 the complete box must stay inside the image. Every annotation references an
 existing dataset class.
@@ -332,8 +319,7 @@ On success, the API returns `{"deleted":[...],"count":2}`. The frontend should
 remove those cards or reload the Gallery after a successful response, and keep
 them visible if the API returns an error. This tombstones the selected images
 and removes their local image files without deleting linked detection history
-or review data; it does not delete images from Roboflow. The endpoint is
-restricted to loopback callers.
+or review data. The endpoint is restricted to loopback callers.
 
 ## Dataset classes
 

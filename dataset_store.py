@@ -183,11 +183,6 @@ class DatasetStore:
                     CHECK (x + width <= 1),
                     CHECK (y + height <= 1)
                 );
-                CREATE TABLE IF NOT EXISTS roboflow_uploads (
-                    image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
-                    roboflow_image_id TEXT NOT NULL,
-                    uploaded_at TEXT NOT NULL
-                );
                 CREATE INDEX IF NOT EXISTS idx_images_created
                     ON images(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_image_labels_class
@@ -302,6 +297,9 @@ class DatasetStore:
                 connection.execute("ALTER TABLE images ADD COLUMN deleted_at TEXT")
             if connection.execute("PRAGMA user_version").fetchone()[0] < 5:
                 connection.execute("PRAGMA user_version = 5")
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 6:
+                connection.execute("DROP TABLE IF EXISTS roboflow_uploads")
+                connection.execute("PRAGMA user_version = 6")
 
     def create_inspection(
         self,
@@ -1475,13 +1473,6 @@ class DatasetStore:
                         *image_ids,
                     ],
                 )
-                connection.execute(
-                    f"""
-                    DELETE FROM roboflow_uploads
-                    WHERE image_id IN ({placeholders})
-                    """,
-                    list(image_ids),
-                )
         except Exception:
             for staged_path, image_path in reversed(staged_files):
                 if staged_path.exists():
@@ -1810,36 +1801,6 @@ class DatasetStore:
             connection.execute(
                 "UPDATE images SET updated_at = ? WHERE id = ?",
                 (datetime.now().astimezone().isoformat(timespec="seconds"), image_id),
-            )
-
-    def roboflow_uploads(self, image_ids: Sequence[str]) -> dict[str, str]:
-        if not image_ids:
-            return {}
-        placeholders = ",".join("?" for _ in image_ids)
-        with self._connection() as connection:
-            rows = connection.execute(
-                f"""
-                SELECT image_id, roboflow_image_id
-                FROM roboflow_uploads
-                WHERE image_id IN ({placeholders})
-                """,
-                list(image_ids),
-            ).fetchall()
-        return {row["image_id"]: row["roboflow_image_id"] for row in rows}
-
-    def mark_roboflow_uploaded(self, image_id: str, roboflow_image_id: str) -> None:
-        with self._connection() as connection:
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO roboflow_uploads (
-                    image_id, roboflow_image_id, uploaded_at
-                ) VALUES (?, ?, ?)
-                """,
-                (
-                    image_id,
-                    roboflow_image_id,
-                    datetime.now().astimezone().isoformat(timespec="seconds"),
-                ),
             )
 
     @staticmethod

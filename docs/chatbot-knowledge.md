@@ -145,9 +145,8 @@ PNG, or WebP file.
 - Deleting a Dataset image removes its stored image but preserves linked
   detection history and review decisions. The image cannot subsequently be
   exported back into the Dataset.
-- Roboflow import is an optional integration and requires server-side
-  configuration and is restricted to loopback callers; do not claim an image
-  was sent unless the API confirms it.
+- Dataset images, classes, labels, and annotations are managed locally by this
+  application.
 
 ### Troubleshooting and setup
 
@@ -164,10 +163,6 @@ PNG, or WebP file.
   configured API base URL and that the Web origin is included in
   `FRONTEND_ORIGINS`. The default API CORS list includes the local Web server
   origin on port `5222`.
-- Roboflow credentials are optional and must remain server-side. If the
-  integration is not configured, do not imply that local Dataset changes were
-  uploaded to Roboflow.
-
 ### Assistant availability
 
 - The assistant is not yet a feature of the Web UI or API. A user cannot ask

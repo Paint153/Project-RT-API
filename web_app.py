@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import logging
 import math
@@ -43,20 +42,12 @@ from dataset_store import (
     NewDetectionObject,
     NewImage,
 )
-from roboflow_client import (
-    RoboflowClient,
-    RoboflowConfigurationError,
-    RoboflowSettings,
-    RoboflowUploadError,
-)
-
 BASE_DIR = Path(__file__).parent
 DEFAULT_MODEL = BASE_DIR / "models" / "rtdetr_model.pt"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_DATASET_UPLOAD_COUNT = 50
 MAX_DATASET_BATCH_BYTES = 100 * 1024 * 1024
 MAX_DATASET_DELETE_COUNT = 100
-MAX_ROBOFLOW_IMAGE_COUNT = 50
 MAX_IMAGE_PIXELS = 40_000_000
 IMAGE_FORMATS = {
     "JPEG": (".jpg", "image/jpeg"),
@@ -330,10 +321,6 @@ class DatasetAnnotationsPayload(BaseModel):
         extra = "forbid"
 
 
-class RoboflowSessionPayload(BaseModel):
-    imageIds: list[str]
-
-
 class DeleteDatasetImagesPayload(BaseModel):
     imageIds: list[str]
 
@@ -380,14 +367,6 @@ class DetectionReviewPayload(BaseModel):
         extra = "forbid"
 
 
-def get_roboflow_client() -> RoboflowClient:
-    try:
-        settings = RoboflowSettings.from_environment()
-    except RoboflowConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return RoboflowClient(settings)
-
-
 def ensure_local_caller(request: Request) -> None:
     client = request.client
     try:
@@ -397,7 +376,7 @@ def ensure_local_caller(request: Request) -> None:
     if not is_local:
         raise HTTPException(
             status_code=403,
-            detail="Roboflow import is only available to local API clients",
+            detail="This operation is only available to local API clients",
         )
 
 
@@ -891,63 +870,6 @@ async def delete_dataset_class(class_id: str) -> dict:
     if not dataset_store.delete_class(class_id):
         raise HTTPException(status_code=404, detail="Class not found")
     return {"deleted": class_id}
-
-
-@app.post("/api/dataset/roboflow/session")
-async def create_roboflow_session(
-    payload: RoboflowSessionPayload,
-    request: Request,
-) -> dict:
-    ensure_local_caller(request)
-    image_ids = payload.imageIds
-    if not image_ids:
-        raise HTTPException(status_code=422, detail="imageIds must not be empty")
-    if len(image_ids) > MAX_ROBOFLOW_IMAGE_COUNT:
-        raise HTTPException(
-            status_code=413,
-            detail=f"No more than {MAX_ROBOFLOW_IMAGE_COUNT} images may be imported at once",
-        )
-    if any(not image_id.strip() or len(image_id) > 64 for image_id in image_ids):
-        raise HTTPException(status_code=422, detail="imageIds contains an invalid ID")
-    if len(set(image_ids)) != len(image_ids):
-        raise HTTPException(status_code=422, detail="imageIds must be unique")
-
-    images = dataset_store.get_images(image_ids)
-    if len(images) != len(image_ids):
-        raise HTTPException(
-            status_code=404,
-            detail="One or more image IDs do not exist or are unavailable",
-        )
-
-    roboflow = get_roboflow_client()
-    already_uploaded = dataset_store.roboflow_uploads(image_ids)
-    for image in images:
-        if image["id"] in already_uploaded:
-            continue
-        image_path = dataset_store.image_path(image["storage_name"])
-        if not image_path.is_file():
-            logger.error("Stored dataset image is missing: %s", image["id"])
-            raise HTTPException(status_code=500, detail="Stored image is unavailable")
-        try:
-            roboflow_image_id = await asyncio.to_thread(
-                roboflow.upload_image,
-                image_path.read_bytes(),
-                image["storage_name"],
-                image["content_type"],
-            )
-        except RoboflowUploadError as exc:
-            logger.warning(
-                "Roboflow upload failed for gallery image %s: %s",
-                image["id"],
-                exc,
-            )
-            raise HTTPException(
-                status_code=502,
-                detail=f"Roboflow upload failed for image {image['id']}",
-            ) from exc
-        dataset_store.mark_roboflow_uploaded(image["id"], roboflow_image_id)
-
-    return {"url": roboflow.project_url}
 
 
 @app.post("/api/detect/upload")

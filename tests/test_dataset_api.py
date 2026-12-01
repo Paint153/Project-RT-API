@@ -1,26 +1,18 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
-from types import SimpleNamespace
-from urllib.error import HTTPError
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from PIL import Image
 
 import web_app
 from dataset_store import DEFAULT_CLASS_COLOR, DatasetStore, NewImage
-from roboflow_client import (
-    RoboflowClient,
-    RoboflowSettings,
-    RoboflowUploadError,
-)
 
 
 def image_bytes(color: str = "red") -> bytes:
@@ -285,8 +277,6 @@ class DatasetApiTests(unittest.TestCase):
             },
         )
         self.assertEqual(saved_annotations.status_code, 200, saved_annotations.text)
-        self.store.mark_roboflow_uploaded(image_id, "remote-image-id")
-
         response = self.client.request(
             "DELETE",
             "/api/dataset/images",
@@ -304,8 +294,6 @@ class DatasetApiTests(unittest.TestCase):
             404,
         )
         self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 1)
-        self.assertEqual(self.store.roboflow_uploads([image_id]), {})
-
     def test_delete_rejects_empty_duplicate_and_missing_ids_without_partial_delete(self) -> None:
         images = self.upload_batch()
 
@@ -575,6 +563,23 @@ class DatasetApiTests(unittest.TestCase):
                     None,
                 ),
             )
+            connection.execute(
+                """
+                CREATE TABLE roboflow_uploads (
+                    image_id TEXT PRIMARY KEY,
+                    roboflow_image_id TEXT NOT NULL,
+                    uploaded_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO roboflow_uploads (
+                    image_id, roboflow_image_id, uploaded_at
+                ) VALUES (?, ?, ?)
+                """,
+                ("legacy-image", "external-id", "2024-01-01T00:00:00+00:00"),
+            )
             connection.execute("PRAGMA user_version = 2")
             connection.commit()
         finally:
@@ -601,7 +606,15 @@ class DatasetApiTests(unittest.TestCase):
         try:
             self.assertEqual(
                 connection.execute("PRAGMA user_version").fetchone()[0],
-                5,
+                6,
+            )
+            self.assertIsNone(
+                connection.execute(
+                    """
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'table' AND name = 'roboflow_uploads'
+                    """
+                ).fetchone()
             )
             self.assertIn(
                 "deleted_at",
@@ -682,101 +695,6 @@ class DatasetApiTests(unittest.TestCase):
         self.assertEqual(missing.status_code, 404)
         self.assertEqual(missing.json(), {"detail": "Class not found"})
 
-    def test_roboflow_import_success_is_idempotent(self) -> None:
-        images = self.upload_batch()
-        roboflow = SimpleNamespace(
-            project_url="https://app.roboflow.com/workspace/project",
-            upload_image=Mock(side_effect=["rf-image-1", "rf-image-2"]),
-        )
-
-        with patch.object(web_app, "get_roboflow_client", return_value=roboflow):
-            first = self.client.post(
-                "/api/dataset/roboflow/session",
-                json={"imageIds": [image["id"] for image in images]},
-            )
-            second = self.client.post(
-                "/api/dataset/roboflow/session",
-                json={"imageIds": [image["id"] for image in images]},
-            )
-
-        self.assertEqual(first.status_code, 200)
-        self.assertEqual(first.json(), {"url": roboflow.project_url})
-        self.assertEqual(second.json(), {"url": roboflow.project_url})
-        self.assertEqual(roboflow.upload_image.call_count, 2)
-
-    def test_roboflow_import_rejects_missing_images_and_upstream_errors(self) -> None:
-        empty = self.client.post(
-            "/api/dataset/roboflow/session",
-            json={"imageIds": []},
-        )
-        self.assertEqual(empty.status_code, 422)
-
-        missing = self.client.post(
-            "/api/dataset/roboflow/session",
-            json={"imageIds": ["missing-image"]},
-        )
-        self.assertEqual(missing.status_code, 404)
-
-        image = self.upload_batch(["one.png"])[0]
-        duplicate_ids = self.client.post(
-            "/api/dataset/roboflow/session",
-            json={"imageIds": [image["id"], image["id"]]},
-        )
-        self.assertEqual(duplicate_ids.status_code, 422)
-
-        roboflow = SimpleNamespace(
-            project_url="https://app.roboflow.com/workspace/project",
-            upload_image=Mock(side_effect=RoboflowUploadError("upstream failed")),
-        )
-        with (
-            patch.object(web_app, "get_roboflow_client", return_value=roboflow),
-            self.assertLogs("web_app", level="WARNING"),
-        ):
-            failure = self.client.post(
-                "/api/dataset/roboflow/session",
-                json={"imageIds": [image["id"]]},
-            )
-        self.assertEqual(failure.status_code, 502)
-        self.assertIsInstance(failure.json()["detail"], str)
-        self.assertNotIn("url", failure.json())
-
-    def test_roboflow_configuration_is_required(self) -> None:
-        image = self.upload_batch(["one.png"])[0]
-        with patch.dict(
-            os.environ,
-            {
-                "ROBOFLOW_API_KEY": "",
-                "ROBOFLOW_WORKSPACE": "",
-                "ROBOFLOW_PROJECT": "",
-            },
-        ):
-            response = self.client.post(
-                "/api/dataset/roboflow/session",
-                json={"imageIds": [image["id"]]},
-            )
-        self.assertEqual(response.status_code, 503)
-        self.assertIsInstance(response.json()["detail"], str)
-
-    def test_roboflow_import_rejects_non_local_client(self) -> None:
-        image = self.upload_batch(["one.png"])[0]
-        roboflow = SimpleNamespace(
-            project_url="https://app.roboflow.com/workspace/project",
-            upload_image=Mock(return_value="external-id"),
-        )
-        with (
-            TestClient(
-                web_app.app,
-                client=("192.0.2.10", 50000),
-            ) as remote_client,
-            patch.object(web_app, "get_roboflow_client", return_value=roboflow),
-        ):
-            response = remote_client.post(
-                "/api/dataset/roboflow/session",
-                json={"imageIds": [image["id"]]},
-            )
-        self.assertEqual(response.status_code, 403)
-        roboflow.upload_image.assert_not_called()
-
     def test_delete_rejects_non_local_client(self) -> None:
         image = self.upload_batch(["one.png"])[0]
         with TestClient(
@@ -790,63 +708,5 @@ class DatasetApiTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 1)
-
-
-class RoboflowClientTests(unittest.TestCase):
-    def test_client_uses_bearer_auth_and_accepts_duplicate_response(self) -> None:
-        response = BytesIO(b'{"success":false,"duplicate":true,"id":"existing-id"}')
-        settings = RoboflowSettings(
-            api_key="private-api-key",
-            workspace="workspace",
-            project="project",
-            timeout_seconds=5,
-        )
-
-        with patch("roboflow_client.urlopen", return_value=response) as urlopen_mock:
-            image_id = RoboflowClient(settings).upload_image(
-                b"image-bytes",
-                "stable-image.png",
-                "image/png",
-            )
-
-        self.assertEqual(image_id, "existing-id")
-        request = urlopen_mock.call_args.args[0]
-        self.assertEqual(request.get_header("Authorization"), "Bearer private-api-key")
-        self.assertNotIn("private-api-key", request.full_url)
-        self.assertIn(b'name="file"; filename="stable-image.png"', request.data)
-        self.assertIn(b"image-bytes", request.data)
-
-    def test_client_retries_transient_rate_limit(self) -> None:
-        settings = RoboflowSettings(
-            api_key="private-api-key",
-            workspace="workspace",
-            project="project",
-            timeout_seconds=5,
-        )
-        rate_limited = HTTPError(
-            "https://api.roboflow.com/",
-            429,
-            "rate limited",
-            {},
-            BytesIO(b""),
-        )
-        success = BytesIO(b'{"success":true,"id":"new-image"}')
-        with (
-            patch(
-                "roboflow_client.urlopen",
-                side_effect=[rate_limited, success],
-            ) as urlopen_mock,
-            patch("roboflow_client.time.sleep"),
-        ):
-            result = RoboflowClient(settings).upload_image(
-                b"content",
-                "stable-image.png",
-                "image/png",
-            )
-
-        self.assertEqual(result, "new-image")
-        self.assertEqual(urlopen_mock.call_count, 2)
-
-
 if __name__ == "__main__":
     unittest.main()
