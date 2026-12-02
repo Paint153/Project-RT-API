@@ -8,6 +8,7 @@ from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -168,6 +169,9 @@ class DatasetApiTests(unittest.TestCase):
         self.assertEqual(saved.status_code, 200, saved.text)
         self.assertEqual(saved.json(), {"annotations": [annotation]})
         self.assertEqual(self.client.get(endpoint).json(), saved.json())
+        gallery_item = self.client.get("/api/dataset/images").json()["items"][0]
+        self.assertEqual(gallery_item["status"], "labeled")
+        self.assertEqual(gallery_item["labels"], ["bumper_damage"])
 
         replacement = {
             "classId": dataset_class["id"],
@@ -188,6 +192,119 @@ class DatasetApiTests(unittest.TestCase):
         self.assertEqual(cleared.status_code, 200, cleared.text)
         self.assertEqual(cleared.json(), {"annotations": []})
         self.assertEqual(self.client.get(endpoint).json(), {"annotations": []})
+        gallery_item = self.client.get("/api/dataset/images").json()["items"][0]
+        self.assertEqual(gallery_item["status"], "unlabeled")
+        self.assertEqual(gallery_item["labels"], [])
+
+    def test_coco_export_includes_annotated_images_and_boxes(self) -> None:
+        annotated, unlabeled = self.upload_batch(
+            ["annotated.png", "unlabeled.png"]
+        )
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "bumper_damage"},
+        ).json()
+        annotation = {
+            "classId": dataset_class["id"],
+            "x": 0.1,
+            "y": 0.2,
+            "width": 0.3,
+            "height": 0.4,
+        }
+        saved = self.client.put(
+            f"/api/dataset/images/{annotated['id']}/annotations",
+            json={"annotations": [annotation]},
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+
+        response = self.client.get("/api/dataset/export/coco")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"], "application/zip")
+        self.assertIn("dataset-coco.zip", response.headers["content-disposition"])
+        stored_image = self.store.get_image(annotated["id"])
+        with ZipFile(BytesIO(response.content)) as archive:
+            self.assertEqual(
+                set(archive.namelist()),
+                {
+                    "annotations.json",
+                    f"images/{stored_image['storage_name']}",
+                },
+            )
+            coco = json.loads(archive.read("annotations.json"))
+            self.assertEqual(len(coco["images"]), 1)
+            self.assertEqual(coco["images"][0]["width"], 18)
+            self.assertEqual(coco["images"][0]["height"], 12)
+            self.assertEqual(
+                coco["categories"],
+                [
+                    {
+                        "id": 1,
+                        "name": "bumper_damage",
+                        "supercategory": "",
+                    }
+                ],
+            )
+            exported_annotation = coco["annotations"][0]
+            self.assertEqual(exported_annotation["image_id"], coco["images"][0]["id"])
+            self.assertEqual(exported_annotation["category_id"], 1)
+            self.assertEqual(exported_annotation["iscrowd"], 0)
+            for actual, expected in zip(
+                exported_annotation["bbox"],
+                [1.8, 2.4, 5.4, 4.8],
+            ):
+                self.assertAlmostEqual(actual, expected)
+            self.assertAlmostEqual(exported_annotation["area"], 25.92)
+            self.assertNotEqual(coco["images"][0]["id"], unlabeled["id"])
+
+    def test_selected_coco_export_contains_only_requested_annotated_images(self) -> None:
+        first, second, unlabeled = self.upload_batch(
+            ["first.png", "second.png", "unlabeled.png"]
+        )
+        dataset_class = self.client.post(
+            "/api/dataset/classes",
+            json={"name": "bumper_damage"},
+        ).json()
+        annotation = {
+            "classId": dataset_class["id"],
+            "x": 0.1,
+            "y": 0.2,
+            "width": 0.3,
+            "height": 0.4,
+        }
+        for image in (first, second):
+            saved = self.client.put(
+                f"/api/dataset/images/{image['id']}/annotations",
+                json={"annotations": [annotation]},
+            )
+            self.assertEqual(saved.status_code, 200, saved.text)
+
+        response = self.client.post(
+            "/api/dataset/export/coco",
+            json={"imageIds": [first["id"]]},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        with ZipFile(BytesIO(response.content)) as archive:
+            coco = json.loads(archive.read("annotations.json"))
+            self.assertEqual(len(coco["images"]), 1)
+            self.assertEqual(len(coco["annotations"]), 1)
+            self.assertNotIn(
+                self.store.get_image(second["id"])["storage_name"],
+                " ".join(archive.namelist()),
+            )
+
+        unannotated_selection = self.client.post(
+            "/api/dataset/export/coco",
+            json={"imageIds": [first["id"], unlabeled["id"]]},
+        )
+        self.assertEqual(unannotated_selection.status_code, 422)
+
+        missing_image = self.client.post(
+            "/api/dataset/export/coco",
+            json={"imageIds": ["missing-image"]},
+        )
+        self.assertEqual(missing_image.status_code, 404)
 
     def test_annotations_reject_missing_image_class_and_invalid_boxes(self) -> None:
         image = self.upload_batch(["annotated.png"])[0]
@@ -523,9 +640,9 @@ class DatasetApiTests(unittest.TestCase):
         self.assertEqual(search.json()["total"], 3)
 
         labeled = self.client.get("/api/dataset/images?status=labeled")
-        self.assertEqual(labeled.json()["total"], 3)
+        self.assertEqual(labeled.json()["total"], 4)
         unlabeled = self.client.get("/api/dataset/images?status=unlabeled")
-        self.assertEqual(unlabeled.json()["total"], 1)
+        self.assertEqual(unlabeled.json()["total"], 0)
 
         feedback_only = self.client.get("/api/dataset/images?source=feedback")
         self.assertEqual(feedback_only.json()["total"], 1)

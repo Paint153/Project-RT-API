@@ -1526,11 +1526,27 @@ class DatasetStore:
             parameters.append(f"%{escaped_search}%")
         if status == "labeled":
             clauses.append(
-                "EXISTS (SELECT 1 FROM image_labels il WHERE il.image_id = i.id)"
+                """
+                (
+                    EXISTS (
+                        SELECT 1 FROM image_labels il WHERE il.image_id = i.id
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM annotations a WHERE a.image_id = i.id
+                    )
+                )
+                """
             )
         elif status == "unlabeled":
             clauses.append(
-                "NOT EXISTS (SELECT 1 FROM image_labels il WHERE il.image_id = i.id)"
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM image_labels il WHERE il.image_id = i.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM annotations a WHERE a.image_id = i.id
+                )
+                """
             )
         if source:
             clauses.append("i.source = ?")
@@ -1650,6 +1666,96 @@ class DatasetStore:
             "labels": [],
             "width": row["width"],
             "height": row["height"],
+        }
+
+    def get_coco_export_data(
+        self,
+        image_ids: Sequence[str] | None = None,
+    ) -> dict:
+        with self._connection() as connection:
+            if image_ids is not None:
+                connection.execute(
+                    """
+                    CREATE TEMP TABLE selected_coco_image_ids (
+                        id TEXT PRIMARY KEY
+                    )
+                    """
+                )
+                connection.executemany(
+                    "INSERT INTO selected_coco_image_ids (id) VALUES (?)",
+                    [(image_id,) for image_id in image_ids],
+                )
+                existing_ids = {
+                    row["id"]
+                    for row in connection.execute(
+                        """
+                        SELECT i.id
+                        FROM images i
+                        JOIN selected_coco_image_ids selected ON selected.id = i.id
+                        WHERE i.deleted_at IS NULL
+                        """
+                    ).fetchall()
+                }
+                if existing_ids != set(image_ids):
+                    raise DatasetImagesNotFoundError(
+                        "One or more selected images were not found"
+                    )
+
+            selected_image_filter = (
+                "AND i.id IN (SELECT id FROM selected_coco_image_ids)"
+                if image_ids is not None
+                else ""
+            )
+            categories = connection.execute(
+                """
+                SELECT id, name
+                FROM classes
+                ORDER BY name COLLATE NOCASE, id
+                """
+            ).fetchall()
+            images = connection.execute(
+                """
+                SELECT i.id, i.storage_name, i.width, i.height
+                FROM images i
+                WHERE i.deleted_at IS NULL
+                    {selected_image_filter}
+                    AND (
+                        EXISTS (
+                            SELECT 1 FROM annotations a
+                            WHERE a.image_id = i.id
+                        )
+                        OR (
+                            i.source = 'feedback'
+                            AND EXISTS (
+                                SELECT 1 FROM detection_results d
+                                WHERE d.image_id = i.id
+                                    AND d.feedback_exported_at IS NOT NULL
+                            )
+                        )
+                    )
+                ORDER BY i.created_at, i.id
+                """.format(selected_image_filter=selected_image_filter)
+            ).fetchall()
+            annotation_image_filter = (
+                "AND a.image_id IN (SELECT id FROM selected_coco_image_ids)"
+                if image_ids is not None
+                else ""
+            )
+            annotations = connection.execute(
+                """
+                SELECT a.image_id, a.class_id, a.x, a.y, a.width, a.height
+                FROM annotations a
+                JOIN images i ON i.id = a.image_id
+                WHERE i.deleted_at IS NULL
+                    {annotation_image_filter}
+                ORDER BY a.rowid
+                """.format(annotation_image_filter=annotation_image_filter)
+            ).fetchall()
+
+        return {
+            "categories": [dict(row) for row in categories],
+            "images": [dict(row) for row in images],
+            "annotations": [dict(row) for row in annotations],
         }
 
     def delete_images(self, image_ids: Sequence[str]) -> list[str]:
@@ -2020,13 +2126,21 @@ class DatasetStore:
         placeholders = ",".join("?" for _ in image_ids)
         rows = connection.execute(
             f"""
-            SELECT il.image_id, c.name
-            FROM image_labels il
-            JOIN classes c ON c.id = il.class_id
-            WHERE il.image_id IN ({placeholders})
-            ORDER BY c.name COLLATE NOCASE
+            SELECT image_id, name
+            FROM (
+                SELECT il.image_id, c.name
+                FROM image_labels il
+                JOIN classes c ON c.id = il.class_id
+                WHERE il.image_id IN ({placeholders})
+                UNION
+                SELECT a.image_id, c.name
+                FROM annotations a
+                JOIN classes c ON c.id = a.class_id
+                WHERE a.image_id IN ({placeholders})
+            )
+            ORDER BY name COLLATE NOCASE
             """,
-            list(image_ids),
+            [*image_ids, *image_ids],
         ).fetchall()
         labels: dict[str, list[str]] = {}
         for row in rows:

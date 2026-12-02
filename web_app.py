@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import math
 import os
 import sqlite3
+import tempfile
 import uuid
+import zipfile
 from collections import deque
 from datetime import datetime
 from io import BytesIO
@@ -16,6 +19,7 @@ import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, StrictStr, validator
+from starlette.background import BackgroundTask
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -323,6 +327,13 @@ class DatasetAnnotationsPayload(BaseModel):
 
 class DeleteDatasetImagesPayload(BaseModel):
     imageIds: list[str]
+
+
+class CocoExportPayload(BaseModel):
+    imageIds: list[StrictStr]
+
+    class Config:
+        extra = "forbid"
 
 
 class InspectionUpdatePayload(BaseModel):
@@ -662,6 +673,143 @@ async def get_dataset_images(
         ],
         "total": total,
     }
+
+
+def create_coco_export_response(export_data: dict) -> FileResponse:
+    category_ids = {
+        category["id"]: index
+        for index, category in enumerate(export_data["categories"], start=1)
+    }
+    image_ids = {
+        image["id"]: index
+        for index, image in enumerate(export_data["images"], start=1)
+    }
+    images_by_id = {
+        image["id"]: image
+        for image in export_data["images"]
+    }
+    coco = {
+        "info": {"description": "Project RT dataset", "version": "1.0"},
+        "licenses": [],
+        "images": [
+            {
+                "id": image_ids[image["id"]],
+                "file_name": f"images/{image['storage_name']}",
+                "width": image["width"],
+                "height": image["height"],
+            }
+            for image in export_data["images"]
+        ],
+        "annotations": [
+            {
+                "id": index,
+                "image_id": image_ids[annotation["image_id"]],
+                "category_id": category_ids[annotation["class_id"]],
+                "bbox": [
+                    annotation["x"]
+                    * images_by_id[annotation["image_id"]]["width"],
+                    annotation["y"]
+                    * images_by_id[annotation["image_id"]]["height"],
+                    annotation["width"]
+                    * images_by_id[annotation["image_id"]]["width"],
+                    annotation["height"]
+                    * images_by_id[annotation["image_id"]]["height"],
+                ],
+                "area": (
+                    annotation["width"]
+                    * images_by_id[annotation["image_id"]]["width"]
+                    * annotation["height"]
+                    * images_by_id[annotation["image_id"]]["height"]
+                ),
+                "iscrowd": 0,
+            }
+            for index, annotation in enumerate(export_data["annotations"], start=1)
+        ],
+        "categories": [
+            {
+                "id": category_ids[category["id"]],
+                "name": category["name"],
+                "supercategory": "",
+            }
+            for category in export_data["categories"]
+        ],
+    }
+
+    temporary_file = tempfile.NamedTemporaryFile(
+        suffix=".zip",
+        delete=False,
+    )
+    archive_path = Path(temporary_file.name)
+    temporary_file.close()
+    try:
+        with zipfile.ZipFile(
+            archive_path,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+        ) as archive:
+            for image in export_data["images"]:
+                image_path = dataset_store.image_path(image["storage_name"])
+                if not image_path.is_file():
+                    logger.error(
+                        "Stored dataset image is missing during COCO export: %s",
+                        image["id"],
+                    )
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Stored dataset image is unavailable",
+                    )
+                archive.write(
+                    image_path,
+                    arcname=f"images/{image['storage_name']}",
+                )
+            archive.writestr(
+                "annotations.json",
+                json.dumps(coco, ensure_ascii=False, indent=2),
+            )
+    except Exception:
+        archive_path.unlink(missing_ok=True)
+        raise
+
+    return FileResponse(
+        archive_path,
+        media_type="application/zip",
+        filename="dataset-coco.zip",
+        background=BackgroundTask(archive_path.unlink, missing_ok=True),
+    )
+
+
+@app.get("/api/dataset/export/coco")
+async def export_dataset_coco() -> FileResponse:
+    return create_coco_export_response(dataset_store.get_coco_export_data())
+
+
+@app.post("/api/dataset/export/coco")
+async def export_selected_dataset_coco(
+    payload: CocoExportPayload,
+) -> FileResponse:
+    image_ids = payload.imageIds
+    if not image_ids:
+        raise HTTPException(status_code=422, detail="imageIds must not be empty")
+    if any(not image_id.strip() or len(image_id) > 64 for image_id in image_ids):
+        raise HTTPException(status_code=422, detail="imageIds contains an invalid ID")
+    if len(set(image_ids)) != len(image_ids):
+        raise HTTPException(status_code=422, detail="imageIds must be unique")
+
+    try:
+        export_data = dataset_store.get_coco_export_data(image_ids)
+    except DatasetImagesNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    exportable_image_ids = {image["id"] for image in export_data["images"]}
+    if exportable_image_ids != set(image_ids):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Each selected image must have bounding-box annotations or be "
+                "an exported negative feedback image"
+            ),
+        )
+    return create_coco_export_response(export_data)
 
 
 @app.get("/images/{image_id}", name="get_dataset_image")

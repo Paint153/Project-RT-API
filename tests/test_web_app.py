@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import unittest
 from contextlib import closing
@@ -9,6 +10,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 import numpy as np
@@ -601,6 +603,12 @@ class WebAppTests(unittest.TestCase):
             ).json()["annotations"],
             [],
         )
+        coco_response = self.client.get("/api/dataset/export/coco")
+        self.assertEqual(coco_response.status_code, 200, coco_response.text)
+        with ZipFile(BytesIO(coco_response.content)) as archive:
+            coco = json.loads(archive.read("annotations.json"))
+        self.assertEqual(len(coco["images"]), 1)
+        self.assertEqual(coco["annotations"], [])
 
     def test_delete_removes_linked_detection_history_and_keeps_file(self) -> None:
         dataset_class = self.client.post(

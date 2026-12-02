@@ -312,6 +312,16 @@ are stored in the `annotations` SQLite table and are deleted automatically
 when their class is deleted. Deleting an image removes it from the Dataset
 without deleting its stored history.
 
+Export the Dataset as a COCO detection archive with
+`GET /api/dataset/export/coco`. To export only selected images, send
+`POST /api/dataset/export/coco` with `{"imageIds":["image-id"]}`. The ZIP
+contains images under `images/` and an `annotations.json` file with COCO image,
+category, and bounding-box annotation records. Normalized top-left boxes are
+converted to pixel `[x, y, width, height]` coordinates. Images with annotations
+and explicitly exported negative feedback images are included; images that have
+not been annotated are omitted. A selected image without annotations or
+reviewed-negative feedback returns `422` rather than treating it as a negative.
+
 To delete images from the local Gallery, the frontend can send:
 
 ```http
