@@ -774,7 +774,7 @@ async def delete_dataset_images(
     except DatasetImagesNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except sqlite3.Error as exc:
-        logger.exception("Could not soft-delete dataset images")
+        logger.exception("Could not delete dataset images and linked detections")
         raise HTTPException(
             status_code=500,
             detail="Could not delete dataset images",

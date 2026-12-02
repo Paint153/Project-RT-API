@@ -157,6 +157,15 @@ class DatasetStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS detection_staging_images (
+                    id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    storage_name TEXT NOT NULL UNIQUE,
+                    content_type TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS classes (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -229,13 +238,19 @@ class DatasetStore:
                 CREATE TABLE IF NOT EXISTS detection_results (
                     id TEXT PRIMARY KEY
                         REFERENCES inspection_history(id) ON DELETE CASCADE,
-                    image_id TEXT NOT NULL UNIQUE
+                    image_id TEXT UNIQUE
                         REFERENCES images(id) ON DELETE RESTRICT,
+                    staged_image_id TEXT UNIQUE
+                        REFERENCES detection_staging_images(id) ON DELETE RESTRICT,
                     review_status TEXT NOT NULL CHECK (
                         review_status IN ('pending', 'approved', 'corrected')
                     ),
                     reviewed_at TEXT,
-                    feedback_exported_at TEXT
+                    feedback_exported_at TEXT,
+                    CHECK (
+                        (image_id IS NOT NULL AND staged_image_id IS NULL)
+                        OR (image_id IS NULL AND staged_image_id IS NOT NULL)
+                    )
                 );
                 CREATE TABLE IF NOT EXISTS detection_objects (
                     id TEXT PRIMARY KEY,
@@ -296,6 +311,101 @@ class DatasetStore:
             if connection.execute("PRAGMA user_version").fetchone()[0] < 6:
                 connection.execute("DROP TABLE IF EXISTS roboflow_uploads")
                 connection.execute("PRAGMA user_version = 6")
+            detection_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(detection_results)"
+                )
+            }
+            if "staged_image_id" not in detection_columns:
+                connection.execute(
+                    """
+                    CREATE TABLE detection_results_new (
+                        id TEXT PRIMARY KEY
+                            REFERENCES inspection_history(id) ON DELETE CASCADE,
+                        image_id TEXT UNIQUE
+                            REFERENCES images(id) ON DELETE RESTRICT,
+                        staged_image_id TEXT UNIQUE
+                            REFERENCES detection_staging_images(id) ON DELETE RESTRICT,
+                        review_status TEXT NOT NULL CHECK (
+                            review_status IN ('pending', 'approved', 'corrected')
+                        ),
+                        reviewed_at TEXT,
+                        feedback_exported_at TEXT,
+                        CHECK (
+                            (image_id IS NOT NULL AND staged_image_id IS NULL)
+                            OR (image_id IS NULL AND staged_image_id IS NOT NULL)
+                        )
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO detection_results_new (
+                        id, image_id, staged_image_id, review_status,
+                        reviewed_at, feedback_exported_at
+                    )
+                    SELECT
+                        id, image_id, NULL, review_status,
+                        reviewed_at, feedback_exported_at
+                    FROM detection_results
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE detection_objects_new (
+                        id TEXT PRIMARY KEY,
+                        detection_id TEXT NOT NULL
+                            REFERENCES detection_results_new(id) ON DELETE CASCADE,
+                        model_class_id INTEGER NOT NULL,
+                        model_class_name TEXT NOT NULL,
+                        detected_class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+                        class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+                        confidence REAL NOT NULL CHECK (
+                            confidence >= 0 AND confidence <= 1
+                        ),
+                        detected_x REAL NOT NULL CHECK (detected_x >= 0),
+                        detected_y REAL NOT NULL CHECK (detected_y >= 0),
+                        detected_width REAL NOT NULL CHECK (detected_width > 0),
+                        detected_height REAL NOT NULL CHECK (detected_height > 0),
+                        x REAL NOT NULL CHECK (x >= 0),
+                        y REAL NOT NULL CHECK (y >= 0),
+                        width REAL NOT NULL CHECK (width > 0),
+                        height REAL NOT NULL CHECK (height > 0),
+                        review_status TEXT NOT NULL CHECK (
+                            review_status IN (
+                                'pending', 'accepted', 'rejected', 'corrected'
+                            )
+                        ),
+                        CHECK (detected_x + detected_width <= 1),
+                        CHECK (detected_y + detected_height <= 1),
+                        CHECK (x + width <= 1),
+                        CHECK (y + height <= 1)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO detection_objects_new
+                    SELECT * FROM detection_objects
+                    """
+                )
+                connection.execute("DROP TABLE detection_objects")
+                connection.execute("DROP TABLE detection_results")
+                connection.execute(
+                    "ALTER TABLE detection_results_new RENAME TO detection_results"
+                )
+                connection.execute(
+                    "ALTER TABLE detection_objects_new RENAME TO detection_objects"
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_detection_objects_result
+                    ON detection_objects(detection_id)
+                    """
+                )
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 7:
+                connection.execute("PRAGMA user_version = 7")
 
     def create_inspection(
         self,
@@ -536,10 +646,10 @@ class DatasetStore:
 
                 connection.execute(
                     """
-                    INSERT INTO images (
+                    INSERT INTO detection_staging_images (
                         id, filename, storage_name, content_type, width, height,
-                        source, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'upload', ?, NULL)
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         image_id,
@@ -554,9 +664,9 @@ class DatasetStore:
                 connection.execute(
                     """
                     INSERT INTO detection_results (
-                        id, image_id, review_status, reviewed_at,
-                        feedback_exported_at
-                    ) VALUES (?, ?, ?, NULL, NULL)
+                        id, image_id, staged_image_id, review_status,
+                        reviewed_at, feedback_exported_at
+                    ) VALUES (?, NULL, ?, ?, NULL, NULL)
                     """,
                     (inspection_id, image_id, result_status),
                 )
@@ -635,37 +745,54 @@ class DatasetStore:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             result = connection.execute(
-                "SELECT image_id FROM detection_results WHERE id = ?",
+                """
+                SELECT image_id, staged_image_id
+                FROM detection_results
+                WHERE id = ?
+                """,
                 (detection_id,),
             ).fetchone()
             if result is None:
                 raise DetectionResultNotFoundError("Detection result not found")
 
             image_id = result["image_id"]
-            connection.execute(
-                "DELETE FROM annotations WHERE image_id = ?",
-                (image_id,),
-            )
-            connection.execute(
-                "DELETE FROM image_labels WHERE image_id = ?",
-                (image_id,),
-            )
+            if image_id is not None:
+                connection.execute(
+                    "DELETE FROM annotations WHERE image_id = ?",
+                    (image_id,),
+                )
+                connection.execute(
+                    "DELETE FROM image_labels WHERE image_id = ?",
+                    (image_id,),
+                )
             connection.execute(
                 "DELETE FROM inspection_history WHERE id = ?",
                 (detection_id,),
             )
+            if result["staged_image_id"] is not None:
+                connection.execute(
+                    "DELETE FROM detection_staging_images WHERE id = ?",
+                    (result["staged_image_id"],),
+                )
 
     def get_detection_result(self, detection_id: str) -> dict | None:
         with self._connection() as connection:
             result_row = connection.execute(
                 """
                 SELECT
-                    d.id, d.image_id, d.review_status, d.reviewed_at,
-                    d.feedback_exported_at, i.filename, i.storage_name,
-                    i.content_type, i.width, i.height, i.deleted_at,
+                    d.id, COALESCE(d.image_id, d.staged_image_id) AS image_id,
+                    d.review_status, d.reviewed_at, d.feedback_exported_at,
+                    COALESCE(i.filename, s.filename) AS filename,
+                    COALESCE(i.storage_name, s.storage_name) AS storage_name,
+                    COALESCE(i.content_type, s.content_type) AS content_type,
+                    COALESCE(i.width, s.width) AS width,
+                    COALESCE(i.height, s.height) AS height,
+                    i.deleted_at,
                     h.time AS created_at
                 FROM detection_results d
-                JOIN images i ON i.id = d.image_id
+                LEFT JOIN images i ON i.id = d.image_id
+                LEFT JOIN detection_staging_images s
+                    ON s.id = d.staged_image_id
                 JOIN inspection_history h ON h.id = d.id
                 WHERE d.id = ?
                 """,
@@ -866,9 +993,19 @@ class DatasetStore:
             connection.execute("BEGIN IMMEDIATE")
             detection = connection.execute(
                 """
-                SELECT d.image_id, d.review_status, i.source, i.deleted_at
+                SELECT
+                    d.image_id, d.staged_image_id, d.review_status,
+                    i.deleted_at,
+                    COALESCE(i.filename, s.filename) AS filename,
+                    COALESCE(i.storage_name, s.storage_name) AS storage_name,
+                    COALESCE(i.content_type, s.content_type) AS content_type,
+                    COALESCE(i.width, s.width) AS width,
+                    COALESCE(i.height, s.height) AS height,
+                    COALESCE(i.created_at, s.created_at) AS created_at
                 FROM detection_results d
-                JOIN images i ON i.id = d.image_id
+                LEFT JOIN images i ON i.id = d.image_id
+                LEFT JOIN detection_staging_images s
+                    ON s.id = d.staged_image_id
                 WHERE d.id = ?
                 """,
                 (detection_id,),
@@ -884,7 +1021,9 @@ class DatasetStore:
                     "All detection objects must be reviewed before export"
                 )
 
-            image_id = detection["image_id"]
+            image_id = detection["image_id"] or detection["staged_image_id"]
+            if image_id is None:
+                raise DetectionResultNotFoundError("Detection result not found")
             accepted_objects = connection.execute(
                 """
                 SELECT id, class_id, x, y, width, height
@@ -908,6 +1047,38 @@ class DatasetStore:
                 ).fetchall()
                 if {row["id"] for row in class_rows} != class_ids:
                     raise DatasetClassNotFoundError("Class not found")
+
+            if detection["staged_image_id"] is not None:
+                connection.execute(
+                    """
+                    INSERT INTO images (
+                        id, filename, storage_name, content_type, width, height,
+                        source, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'feedback', ?, ?)
+                    """,
+                    (
+                        image_id,
+                        detection["filename"],
+                        detection["storage_name"],
+                        detection["content_type"],
+                        detection["width"],
+                        detection["height"],
+                        detection["created_at"],
+                        exported_at,
+                    ),
+                )
+                connection.execute(
+                    """
+                    UPDATE detection_results
+                    SET image_id = ?, staged_image_id = NULL
+                    WHERE id = ?
+                    """,
+                    (image_id, detection_id),
+                )
+                connection.execute(
+                    "DELETE FROM detection_staging_images WHERE id = ?",
+                    (image_id,),
+                )
 
             connection.execute(
                 "DELETE FROM annotations WHERE image_id = ?",
@@ -987,10 +1158,13 @@ class DatasetStore:
                     i.id, i.time, i.channel, i.source, i.cars, i.confidences,
                     i.legacy_status, i.status, i.review_outcome,
                     d.id AS detection_id, d.review_status AS detection_status,
-                    d.image_id, im.deleted_at
+                    COALESCE(d.image_id, d.staged_image_id) AS image_id,
+                    im.deleted_at
                 FROM inspection_history i
                 LEFT JOIN detection_results d ON d.id = i.id
                 LEFT JOIN images im ON im.id = d.image_id
+                LEFT JOIN detection_staging_images s
+                    ON s.id = d.staged_image_id
                 ORDER BY i.time DESC, i.id DESC
                 LIMIT ?
                 """,
@@ -1039,7 +1213,8 @@ class DatasetStore:
                 (
                     lower(i.source) LIKE lower(?) ESCAPE '\\'
                     OR lower(i.channel) LIKE lower(?) ESCAPE '\\'
-                    OR lower(COALESCE(im.filename, '')) LIKE lower(?) ESCAPE '\\'
+                    OR lower(COALESCE(im.filename, s.filename, ''))
+                        LIKE lower(?) ESCAPE '\\'
                 )
                 """
             )
@@ -1058,6 +1233,8 @@ class DatasetStore:
             FROM inspection_history i
             LEFT JOIN detection_results d ON d.id = i.id
             LEFT JOIN images im ON im.id = d.image_id
+            LEFT JOIN detection_staging_images s
+                ON s.id = d.staged_image_id
         """
         with self._connection() as connection:
             total = connection.execute(
@@ -1070,7 +1247,9 @@ class DatasetStore:
                     i.id, i.time, i.channel, i.source, i.cars, i.confidences,
                     i.legacy_status, i.status, i.review_outcome,
                     d.id AS detection_id, d.review_status AS detection_status,
-                    d.image_id, im.filename, im.deleted_at,
+                    COALESCE(d.image_id, d.staged_image_id) AS image_id,
+                    COALESCE(im.filename, s.filename) AS filename,
+                    im.deleted_at,
                     ({HISTORY_SOURCE_CATEGORY_SQL}) AS source_type
                 {joins}
                 {where_clause}
@@ -1449,7 +1628,29 @@ class DatasetStore:
 
     def get_image(self, image_id: str) -> dict | None:
         images = self.get_images([image_id])
-        return images[0] if images else None
+        if images:
+            return images[0]
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT id, filename, storage_name, content_type, width, height
+                FROM detection_staging_images
+                WHERE id = ?
+                """,
+                (image_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "filename": row["filename"],
+            "storage_name": row["storage_name"],
+            "content_type": row["content_type"],
+            "source": "upload",
+            "labels": [],
+            "width": row["width"],
+            "height": row["height"],
+        }
 
     def delete_images(self, image_ids: Sequence[str]) -> list[str]:
         placeholders = ",".join("?" for _ in image_ids)
@@ -1469,18 +1670,33 @@ class DatasetStore:
                     "One or more image IDs do not exist"
                 )
 
+            detection_rows = connection.execute(
+                f"""
+                SELECT id
+                FROM detection_results
+                WHERE image_id IN ({placeholders})
+                """,
+                list(image_ids),
+            ).fetchall()
+            if detection_rows:
+                detection_ids = [row["id"] for row in detection_rows]
+                detection_placeholders = ",".join(
+                    "?" for _ in detection_ids
+                )
+                connection.execute(
+                    f"""
+                    DELETE FROM inspection_history
+                    WHERE id IN ({detection_placeholders})
+                    """,
+                    detection_ids,
+                )
+
             connection.execute(
                 f"""
-                UPDATE images
-                SET deleted_at = COALESCE(deleted_at, ?)
+                DELETE FROM images
                 WHERE id IN ({placeholders})
                 """,
-                [
-                    datetime.now().astimezone().isoformat(
-                        timespec="microseconds"
-                    ),
-                    *image_ids,
-                ],
+                list(image_ids),
             )
         return list(image_ids)
 

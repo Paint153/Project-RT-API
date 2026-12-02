@@ -252,7 +252,7 @@ class DatasetApiTests(unittest.TestCase):
         malformed = self.client.put(endpoint, json={"annotations": [{"x": 0.1}]})
         self.assertEqual(malformed.status_code, 422)
 
-    def test_delete_soft_deletes_selected_image_and_keeps_stored_data(self) -> None:
+    def test_delete_removes_selected_image_and_linked_data_but_keeps_file(self) -> None:
         images = self.upload_batch()
         image_id = images[0]["id"]
         stored_path = self.store.image_path(
@@ -321,33 +321,33 @@ class DatasetApiTests(unittest.TestCase):
         with closing(sqlite3.connect(self.store.database_path)) as connection:
             self.assertEqual(
                 connection.execute(
-                    "SELECT COUNT(*) FROM images WHERE id = ? AND deleted_at IS NOT NULL",
+                    "SELECT COUNT(*) FROM images WHERE id = ?",
                     (image_id,),
                 ).fetchone()[0],
-                1,
+                0,
             )
             self.assertEqual(
                 connection.execute(
                     "SELECT COUNT(*) FROM image_labels WHERE image_id = ?",
                     (image_id,),
                 ).fetchone()[0],
-                1,
+                0,
             )
             self.assertEqual(
                 connection.execute(
                     "SELECT COUNT(*) FROM annotations WHERE image_id = ?",
                     (image_id,),
                 ).fetchone()[0],
-                1,
+                0,
             )
 
-    def test_delete_database_error_does_not_partially_soft_delete(self) -> None:
+    def test_delete_database_error_does_not_partially_delete(self) -> None:
         images = self.upload_batch()
         with closing(sqlite3.connect(self.store.database_path)) as connection:
             connection.execute(
                 """
-                CREATE TRIGGER reject_image_soft_delete
-                BEFORE UPDATE OF deleted_at ON images
+                CREATE TRIGGER reject_image_delete
+                BEFORE DELETE ON images
                 BEGIN
                     SELECT RAISE(ABORT, 'simulated database failure');
                 END
@@ -374,11 +374,71 @@ class DatasetApiTests(unittest.TestCase):
         with closing(sqlite3.connect(self.store.database_path)) as connection:
             self.assertEqual(
                 connection.execute(
-                    "SELECT COUNT(*) FROM images WHERE deleted_at IS NOT NULL"
+                    "SELECT COUNT(*) FROM images"
                 ).fetchone()[0],
-                0,
+                2,
             )
         self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 2)
+
+    def test_delete_also_removes_linked_detection_history(self) -> None:
+        images = self.upload_batch()
+        image_id = images[0]["id"]
+        detection_id = "delete-guard-task"
+        self.store.create_inspection(
+            inspection_id=detection_id,
+            time="2026-01-01T00:00:00+00:00",
+            channel="upload",
+            source="referenced-image.png",
+            cars=0,
+            confidences=[],
+            legacy_status="Ready",
+            status="completed",
+        )
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            connection.execute(
+                """
+                INSERT INTO detection_results (
+                    id, image_id, review_status, reviewed_at, feedback_exported_at
+                ) VALUES (?, ?, 'approved', NULL, NULL)
+                """,
+                (detection_id, image_id),
+            )
+            connection.commit()
+
+        response = self.client.request(
+            "DELETE",
+            "/api/dataset/images",
+            json={"imageIds": [image_id, images[1]["id"]]},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"deleted": [image_id, images[1]["id"]], "count": 2},
+        )
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            for deleted_image_id in (image_id, images[1]["id"]):
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM images WHERE id = ?",
+                        (deleted_image_id,),
+                    ).fetchone()[0],
+                    0,
+                )
+            for table, column in (
+                ("inspection_history", "id"),
+                ("detection_results", "id"),
+                ("detection_objects", "detection_id"),
+            ):
+                with self.subTest(table=table):
+                    self.assertEqual(
+                        connection.execute(
+                            f"SELECT COUNT(*) FROM {table} WHERE {column} = ?",
+                            (detection_id,),
+                        ).fetchone()[0],
+                        0,
+                    )
 
     def test_delete_rejects_empty_duplicate_and_missing_ids_without_partial_delete(self) -> None:
         images = self.upload_batch()
@@ -605,6 +665,109 @@ class DatasetApiTests(unittest.TestCase):
             0,
         )
 
+    def test_v6_detection_schema_migrates_without_losing_review_data(self) -> None:
+        database_path = Path(self.temp_directory.name) / "legacy-v6.sqlite3"
+        with closing(sqlite3.connect(database_path)) as connection:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.executescript(
+                """
+                CREATE TABLE images (
+                    id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    storage_name TEXT NOT NULL UNIQUE,
+                    content_type TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    deleted_at TEXT
+                );
+                CREATE TABLE classes (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    name_key TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL
+                );
+                CREATE TABLE inspection_history (
+                    id TEXT PRIMARY KEY,
+                    time TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    cars INTEGER NOT NULL,
+                    confidences TEXT NOT NULL,
+                    legacy_status TEXT NOT NULL,
+                    status TEXT,
+                    review_outcome TEXT
+                );
+                CREATE TABLE detection_results (
+                    id TEXT PRIMARY KEY REFERENCES inspection_history(id) ON DELETE CASCADE,
+                    image_id TEXT NOT NULL UNIQUE REFERENCES images(id) ON DELETE RESTRICT,
+                    review_status TEXT NOT NULL,
+                    reviewed_at TEXT,
+                    feedback_exported_at TEXT
+                );
+                CREATE TABLE detection_objects (
+                    id TEXT PRIMARY KEY,
+                    detection_id TEXT NOT NULL REFERENCES detection_results(id) ON DELETE CASCADE,
+                    model_class_id INTEGER NOT NULL,
+                    model_class_name TEXT NOT NULL,
+                    detected_class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+                    class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+                    confidence REAL NOT NULL,
+                    detected_x REAL NOT NULL,
+                    detected_y REAL NOT NULL,
+                    detected_width REAL NOT NULL,
+                    detected_height REAL NOT NULL,
+                    x REAL NOT NULL,
+                    y REAL NOT NULL,
+                    width REAL NOT NULL,
+                    height REAL NOT NULL,
+                    review_status TEXT NOT NULL
+                );
+                INSERT INTO images VALUES (
+                    'legacy-image', 'legacy.png', 'legacy.png', 'image/png',
+                    18, 12, 'upload', '2026-01-01T00:00:00+00:00', NULL, NULL
+                );
+                INSERT INTO classes VALUES ('legacy-class', 'car', 'car', '#e54b43');
+                INSERT INTO inspection_history VALUES (
+                    'legacy-task', '2026-01-01T00:00:00+00:00', 'upload',
+                    'legacy.png', 1, '[0.9]', 'Ready', 'completed', NULL
+                );
+                INSERT INTO detection_results VALUES (
+                    'legacy-task', 'legacy-image', 'approved',
+                    '2026-01-01T00:00:00+00:00', NULL
+                );
+                INSERT INTO detection_objects VALUES (
+                    'legacy-object', 'legacy-task', 2, 'car', 'legacy-class',
+                    'legacy-class', 0.9, 0.1, 0.1, 0.2, 0.2,
+                    0.1, 0.1, 0.2, 0.2, 'rejected'
+                );
+                PRAGMA user_version = 6;
+                """
+            )
+
+        legacy_store = DatasetStore(
+            database_path,
+            Path(self.temp_directory.name) / "legacy-v6-images",
+        )
+        legacy_store.initialize()
+
+        result = legacy_store.get_detection_result("legacy-task")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["image"]["id"], "legacy-image")
+        self.assertEqual(result["objects"][0]["status"], "rejected")
+        self.assertEqual(legacy_store.list_images(0, 10, "", "", "", "")[1], 1)
+        with closing(sqlite3.connect(database_path)) as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                7,
+            )
+            self.assertEqual(
+                connection.execute("PRAGMA foreign_key_check").fetchall(),
+                [],
+            )
+
     def test_legacy_class_rows_receive_default_color_migration(self) -> None:
         database_path = Path(self.temp_directory.name) / "legacy.sqlite3"
         connection = sqlite3.connect(database_path)
@@ -699,7 +862,7 @@ class DatasetApiTests(unittest.TestCase):
         try:
             self.assertEqual(
                 connection.execute("PRAGMA user_version").fetchone()[0],
-                6,
+                7,
             )
             self.assertIsNone(
                 connection.execute(

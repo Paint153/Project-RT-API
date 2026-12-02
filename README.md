@@ -139,8 +139,9 @@ workflow state is exposed as `inspectionStatus` so existing consumers of
 `detections` fields, and adds a persistent `detectionId`, `image`, `reviewStatus`,
 and normalized `objects`. Each object has a stable ID, model class ID/name,
 optional matching Dataset `classId`, confidence, normalized bounding box, and
-review status. The uploaded image is stored through the existing Dataset image
-storage and served from its `imageUrl`.
+review status. The uploaded file and metadata are kept in
+`detection_staging_images`, served from its `imageUrl`, and are not inserted
+into `images` or listed in the Dataset before export.
 
 Read the complete result with `GET /api/detections/{detectionId}`. Submit
 per-object decisions with `PUT /api/detections/{detectionId}/review`:
@@ -165,8 +166,9 @@ per-object decisions with `PUT /api/detections/{detectionId}/review`:
 Discard a detection task with `DELETE /api/detections/{detectionId}`. It returns
 `204 No Content` when deleted and `404` when no detection task exists. The task,
 inspection history, detected objects, and review data are removed transactionally.
-Annotations and image labels linked to the task's source image are removed in
-the same transaction. The source image, its image file, and Dataset classes remain.
+Annotations and image labels linked to an exported image are removed in the same
+transaction, while its Dataset row and file remain. Discarding an unexported
+task removes its staging metadata; the stored image file and Dataset classes remain.
 
 The review request updates only the listed objects; omitted objects keep their
 current state, and omitted fields on a listed object retain their current
@@ -184,27 +186,21 @@ before export.
 Export a fully reviewed result with
 `POST /api/detections/{detectionId}/export-feedback`. Only accepted and
 corrected objects become Dataset labels and annotations; rejected objects stay
-in the detection review history. Export changes the existing image record's
-source to `feedback` and replaces its annotation set in one transaction.
-Repeating the export reuses the same image and stable object/annotation IDs.
-Exporting while objects remain pending returns `409`. Images linked to detection
-history can be deleted from the Dataset with `DELETE /api/dataset/images`.
-Deletion preserves the detection, object bounding boxes, and review decisions,
-and only sets `images.deleted_at`. The database row, local image file, labels,
-and annotations remain stored; the image is excluded from Dataset listings and
-class annotation counts.
-`GET /api/history` keeps the record and adds `imageDeleted: true` with
-`thumbnailUrl: null`. `GET /api/detections/{detectionId}` remains `200` and
-returns the original `objects`/`detections` and review fields, with
-`imageDeleted: true` at the response and `image` levels and `imageUrl: null`.
-Web clients should use `imageDeleted` to show “รูปถูกลบออกจากระบบไปแล้ว”
-instead of trying to display an image.
+in the detection review history. Export moves the staged image into `images`
+with source `feedback` and applies its accepted/corrected labels and
+annotations in one transaction. Repeating the export reuses the same image and
+stable object/annotation IDs.
+If all objects are rejected, export succeeds as a negative Dataset image with
+no labels or annotations. Exporting while objects remain pending returns `409`.
+Deleting an image linked
+to detection history also deletes its inspection history, detection result, and
+detection objects in the same transaction.
 
 `POST /api/detections/{detectionId}/export-feedback` returns `409` with
 `{"detail":"Cannot export feedback because the source image has been deleted"}`
-when its source image has been deleted. This prevents a deleted image from
-being reintroduced into the Dataset. Repeating the image deletion is
-idempotent and keeps the original deletion timestamp.
+when its source image has a legacy soft-delete marker. The Dataset delete
+endpoint removes linked detection history, so a later export for that task
+returns `404`.
 
 `GET /api/history` now reads persistent inspection records and retains its
 legacy fields. Detection-backed entries add `detectionId`, `reviewStatus`,
@@ -225,8 +221,9 @@ also returns `total` and accepts `search`, `status`, `source`, `offset`, and
 
 Detection-backed history rows add `detectionId`, `thumbnailUrl`, `fileName`,
 `sourceType`, `createdAt`, `detectedClasses`, `avgConfidence`, and
-`reviewStatus`. `imageDeleted` is false for an available image and true after
-its file is removed; deleted images have a null `thumbnailUrl` and `imageUrl`.
+`reviewStatus`. `imageDeleted` is true for legacy soft-deleted images, which
+have a null `thumbnailUrl` and `imageUrl`; Dataset deletion removes associated
+detection history from these results.
 The legacy `source` field continues to contain its original
 value (normally the uploaded filename); use `sourceType` for the normalized
 media category. Thumbnail URLs use the existing Dataset image route and are
@@ -254,8 +251,10 @@ camera counts or FPS.
 
 SQLite startup migration version 4 adds `detection_results` and
 `detection_objects`; migration version 5 adds nullable `images.deleted_at` for
-image tombstones. Existing detection results, objects, and review data remain
-in place when an image is deleted.
+image tombstones; migration version 7 adds `detection_staging_images` and
+supports detection results that reference either a staged or exported image.
+Existing detection results, objects, and review data remain in place during
+migration.
 
 There is no `frontend/` directory in this workspace, so the Dashboard UI must
 call `GET /api/dashboard/summary` and render the response above. It should treat
@@ -324,10 +323,12 @@ Content-Type: application/json
 
 On success, the API returns `{"deleted":[...],"count":2}`. The frontend should
 remove those cards or reload the Gallery after a successful response, and keep
-them visible if the API returns an error. This soft-deletes the selected images
-by setting `deleted_at`; image rows, local image files, labels, and annotations
-are retained. Deleted images are excluded from Gallery listings. The endpoint
-is restricted to loopback callers.
+them visible if the API returns an error. The endpoint permanently deletes the
+selected `images` rows and any linked inspection history, detection results,
+detection objects, labels, and annotations; local image files are retained.
+The whole request is atomic: missing IDs return `404`, database errors return
+`500` without partially deleting the batch. The endpoint is restricted to
+loopback callers.
 
 ## Dataset classes
 

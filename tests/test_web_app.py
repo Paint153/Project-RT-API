@@ -157,6 +157,32 @@ class WebAppTests(unittest.TestCase):
             result.json()["detections"][0]["reviewStatus"],
             "pending",
         )
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
+        self.assertEqual(
+            self.client.get(body["image"]["imageUrl"]).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(
+                f"/api/dataset/images/{body['image']['id']}/annotations"
+            ).status_code,
+            404,
+        )
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM images WHERE id = ?",
+                    (body["image"]["id"],),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM detection_staging_images WHERE id = ?",
+                    (body["image"]["id"],),
+                ).fetchone()[0],
+                1,
+            )
 
     def test_delete_detection_task_removes_linked_labels_and_annotations(self) -> None:
         dataset_class = self.client.post(
@@ -169,6 +195,26 @@ class WebAppTests(unittest.TestCase):
         ).json()
         detection_id = detected["detectionId"]
         image_id = detected["image"]["id"]
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
+        review = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {
+                        "id": item["id"],
+                        "status": "accepted",
+                        "classId": dataset_class["id"],
+                    }
+                    for item in detected["objects"]
+                ]
+            },
+        )
+        self.assertEqual(review.status_code, 200, review.text)
+        exported = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+        self.assertEqual(exported.status_code, 200, exported.text)
+
         annotation = {
             "classId": dataset_class["id"],
             "x": 0.1,
@@ -182,20 +228,6 @@ class WebAppTests(unittest.TestCase):
         )
         self.assertEqual(saved_annotations.status_code, 200, saved_annotations.text)
         self.store.add_label(image_id, dataset_class["id"])
-
-        review = self.client.put(
-            f"/api/detections/{detection_id}/review",
-            json={
-                "objects": [
-                    {
-                        "id": detected["objects"][0]["id"],
-                        "status": "accepted",
-                        "classId": dataset_class["id"],
-                    }
-                ]
-            },
-        )
-        self.assertEqual(review.status_code, 200, review.text)
 
         image = self.store.get_image(image_id)
         stored_path = self.store.image_path(image["storage_name"])
@@ -311,6 +343,37 @@ class WebAppTests(unittest.TestCase):
                 1,
             )
 
+    def test_discarding_unexported_detection_removes_staging_record(self) -> None:
+        detected = self.client.post(
+            "/api/detect/upload",
+            files={"file": ("discard-staged.png", image_bytes(), "image/png")},
+        ).json()
+        detection_id = detected["detectionId"]
+        image_id = detected["image"]["id"]
+        image = self.store.get_image(image_id)
+        stored_path = self.store.image_path(image["storage_name"])
+
+        discarded = self.client.delete(f"/api/detections/{detection_id}")
+
+        self.assertEqual(discarded.status_code, 204)
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
+        self.assertTrue(stored_path.is_file())
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM images WHERE id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM detection_staging_images WHERE id = ?",
+                    (image_id,),
+                ).fetchone()[0],
+                0,
+            )
+
     def test_delete_detection_task_returns_500_and_rolls_back_on_database_error(self) -> None:
         dataset_class = self.client.post(
             "/api/dataset/classes",
@@ -322,6 +385,24 @@ class WebAppTests(unittest.TestCase):
         ).json()
         detection_id = detected["detectionId"]
         image_id = detected["image"]["id"]
+        reviewed = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {
+                        "id": item["id"],
+                        "status": "accepted",
+                        "classId": dataset_class["id"],
+                    }
+                    for item in detected["objects"]
+                ]
+            },
+        )
+        self.assertEqual(reviewed.status_code, 200, reviewed.text)
+        exported = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+        self.assertEqual(exported.status_code, 200, exported.text)
         self.client.put(
             f"/api/dataset/images/{image_id}/annotations",
             json={
@@ -395,6 +476,7 @@ class WebAppTests(unittest.TestCase):
             "/api/detect/upload",
             files={"file": ("review.png", image_bytes(), "image/png")},
         ).json()
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
         detection_id = detected["detectionId"]
         first, second = detected["objects"]
 
@@ -478,7 +560,49 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(feedback_images["total"], 1)
         self.assertEqual(feedback_images["items"][0]["id"], detected["image"]["id"])
 
-    def test_delete_image_preserves_detection_history_and_rejects_feedback_export(self) -> None:
+    def test_export_all_rejected_objects_as_negative_dataset_image(self) -> None:
+        detected = self.client.post(
+            "/api/detect/upload",
+            files={"file": ("negative-sample.png", image_bytes(), "image/png")},
+        ).json()
+        self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
+        detection_id = detected["detectionId"]
+        rejected = self.client.put(
+            f"/api/detections/{detection_id}/review",
+            json={
+                "objects": [
+                    {"id": item["id"], "status": "rejected"}
+                    for item in detected["objects"]
+                ]
+            },
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.text)
+        self.assertEqual(rejected.json()["status"], "approved")
+        self.assertTrue(
+            all(item["status"] == "rejected" for item in rejected.json()["objects"])
+        )
+
+        exported = self.client.post(
+            f"/api/detections/{detection_id}/export-feedback"
+        )
+
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertEqual(exported.json()["source"], "feedback")
+        self.assertEqual(exported.json()["imageId"], detected["image"]["id"])
+        self.assertEqual(exported.json()["annotations"], [])
+        images = self.client.get("/api/dataset/images?source=feedback").json()
+        self.assertEqual(images["total"], 1)
+        self.assertEqual(images["items"][0]["id"], detected["image"]["id"])
+        self.assertEqual(images["items"][0]["labels"], [])
+        self.assertEqual(images["items"][0]["status"], "unlabeled")
+        self.assertEqual(
+            self.client.get(
+                f"/api/dataset/images/{detected['image']['id']}/annotations"
+            ).json()["annotations"],
+            [],
+        )
+
+    def test_delete_removes_linked_detection_history_and_keeps_file(self) -> None:
         dataset_class = self.client.post(
             "/api/dataset/classes",
             json={"name": "car"},
@@ -523,13 +647,12 @@ class WebAppTests(unittest.TestCase):
             )
 
         self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(
+            deleted.json(),
+            {"deleted": [image_id], "count": 1},
+        )
         self.assertTrue(stored_path.exists())
-        with closing(sqlite3.connect(self.store.database_path)) as connection:
-            deleted_at = connection.execute(
-                "SELECT deleted_at FROM images WHERE id = ?",
-                (image_id,),
-            ).fetchone()[0]
-        self.assertIsNotNone(deleted_at)
+        self.assertEqual(self.client.get(f"/images/{image_id}").status_code, 404)
         self.assertEqual(self.client.get("/api/dataset/images").json()["total"], 0)
         self.assertEqual(
             self.client.get("/api/dataset/images?source=feedback").json()["total"],
@@ -539,67 +662,37 @@ class WebAppTests(unittest.TestCase):
             self.client.get("/api/dataset/classes").json()["items"][0]["count"],
             0,
         )
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            for table, column, value in (
+                ("images", "id", image_id),
+                ("annotations", "image_id", image_id),
+                ("image_labels", "image_id", image_id),
+                ("inspection_history", "id", detection_id),
+                ("detection_results", "id", detection_id),
+                ("detection_objects", "detection_id", detection_id),
+            ):
+                with self.subTest(table=table):
+                    self.assertEqual(
+                        connection.execute(
+                            f"SELECT COUNT(*) FROM {table} WHERE {column} = ?",
+                            (value,),
+                        ).fetchone()[0],
+                        0,
+                    )
+
+        history_ids = {
+            item["detectionId"]
+            for item in self.client.get("/api/history").json()["items"]
+        }
+        self.assertNotIn(detection_id, history_ids)
         self.assertEqual(
-            self.client.get(f"/images/{image_id}").status_code,
+            self.client.get(f"/api/detections/{detection_id}").status_code,
             404,
         )
-
-        with TestClient(
-            web_app.app,
-            client=("127.0.0.1", 50000),
-        ) as local_client:
-            repeated_delete = local_client.request(
-                "DELETE",
-                "/api/dataset/images",
-                json={"imageIds": [image_id]},
-            )
-        self.assertEqual(repeated_delete.status_code, 200, repeated_delete.text)
-        self.assertEqual(repeated_delete.json(), {"deleted": [image_id], "count": 1})
-        self.assertTrue(stored_path.exists())
-        with closing(sqlite3.connect(self.store.database_path)) as connection:
-            self.assertEqual(
-                connection.execute(
-                    "SELECT deleted_at FROM images WHERE id = ?",
-                    (image_id,),
-                ).fetchone()[0],
-                deleted_at,
-            )
-
-        history_item = next(
-            item
-            for item in self.client.get("/api/history").json()["items"]
-            if item["detectionId"] == detection_id
-        )
-        self.assertTrue(history_item["imageDeleted"])
-        self.assertIsNone(history_item["thumbnailUrl"])
-        self.assertIsNone(history_item["imageUrl"])
-        self.assertEqual(history_item["fileName"], "delete-me.png")
-
-        detail = self.client.get(f"/api/detections/{detection_id}")
-        self.assertEqual(detail.status_code, 200, detail.text)
-        self.assertTrue(detail.json()["imageDeleted"])
-        self.assertTrue(detail.json()["image"]["imageDeleted"])
-        self.assertIsNone(detail.json()["imageUrl"])
-        self.assertIsNone(detail.json()["image"]["imageUrl"])
-        self.assertEqual(detail.json()["objects"], reviewed.json()["objects"])
-        self.assertEqual(detail.json()["reviewedAt"], reviewed.json()["reviewedAt"])
-        self.assertEqual(
-            detail.json()["feedbackExportedAt"],
-            exported.json()["exportedAt"],
-        )
-        self.assertEqual(
-            [item["status"] for item in detail.json()["objects"]],
-            ["accepted", "rejected"],
-        )
-
-        deleted_export = self.client.post(
+        repeated_export = self.client.post(
             f"/api/detections/{detection_id}/export-feedback"
         )
-        self.assertEqual(deleted_export.status_code, 409)
-        self.assertEqual(
-            deleted_export.json()["detail"],
-            "Cannot export feedback because the source image has been deleted",
-        )
+        self.assertEqual(repeated_export.status_code, 404)
 
     def test_detection_review_validates_references_and_corrected_boxes(self) -> None:
         car_class = self.client.post(
