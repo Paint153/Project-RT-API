@@ -378,6 +378,20 @@ class DetectionReviewPayload(BaseModel):
         extra = "forbid"
 
 
+class LiveFrameDetection(BaseModel):
+    className: str
+    confidence: float
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+
+class LiveFrameDetectionResponse(BaseModel):
+    detections: list[LiveFrameDetection]
+    carCount: int
+
+
 def ensure_local_caller(request: Request) -> None:
     client = request.client
     try:
@@ -1030,6 +1044,56 @@ async def delete_dataset_class(class_id: str) -> dict:
     if not dataset_store.delete_class(class_id):
         raise HTTPException(status_code=404, detail="Class not found")
     return {"deleted": class_id}
+
+
+@app.post(
+    "/api/detect/frame",
+    response_model=LiveFrameDetectionResponse,
+)
+async def detect_frame(
+    file: UploadFile = File(...),
+    conf: float = Query(default=0.5),
+) -> LiveFrameDetectionResponse:
+    if not math.isfinite(conf) or conf < 0.05 or conf > 0.95:
+        raise HTTPException(
+            status_code=400,
+            detail="Confidence must be between 0.05 and 0.95",
+        )
+
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Image must be no larger than 20 MB",
+        )
+
+    frame, _, _, _, _ = decode_supported_image(data)
+
+    try:
+        ensure_model_loaded()
+        detections = detector.detect_cars(frame, conf_threshold=conf)
+    except Exception as exc:
+        logger.exception("Live frame detection failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Live frame detection failed",
+        ) from exc
+
+    serialized_detections = [
+        LiveFrameDetection(
+            className=item.class_name,
+            confidence=round(item.confidence, 3),
+            x1=item.x1,
+            y1=item.y1,
+            x2=item.x2,
+            y2=item.y2,
+        )
+        for item in detections
+    ]
+    return LiveFrameDetectionResponse(
+        detections=serialized_detections,
+        carCount=len(serialized_detections),
+    )
 
 
 @app.post("/api/detect/upload")

@@ -143,6 +143,35 @@ review status. The uploaded file and metadata are kept in
 `detection_staging_images`, served from its `imageUrl`, and are not inserted
 into `images` or listed in the Dataset before export.
 
+### Live camera frames
+
+Send each camera frame as multipart field `file` to
+`POST /api/detect/frame?conf=0.5`. The endpoint uses the same RT-DETR model and
+pixel-coordinate detections as the image upload route, and returns only:
+
+```json
+{
+  "detections": [
+    {
+      "className": "car",
+      "confidence": 0.92,
+      "x1": 20,
+      "y1": 30,
+      "x2": 180,
+      "y2": 150
+    }
+  ],
+  "carCount": 1
+}
+```
+
+An empty frame returns `{"detections":[],"carCount":0}`. Frames are not saved
+and do not create detection results or history records. The request uses the
+same image validation limits as `/api/detect/upload`: JPEG, PNG, or WebP up to
+20 MB and 40 megapixels, and a `conf` threshold from `0.05` to `0.95`. Invalid
+input returns a descriptive HTTP error; model inference failures return `500`.
+CORS uses the same configured frontend origins as the rest of the API.
+
 Read the complete result with `GET /api/detections/{detectionId}`. Submit
 per-object decisions with `PUT /api/detections/{detectionId}/review`:
 

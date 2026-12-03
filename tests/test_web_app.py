@@ -186,6 +186,137 @@ class WebAppTests(unittest.TestCase):
                 1,
             )
 
+    def test_live_frame_returns_detections_without_persisting_history(self) -> None:
+        response = self.client.post(
+            "/api/detect/frame?conf=0.60",
+            files={"file": ("frame.png", image_bytes(), "image/png")},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "detections": [
+                    {
+                        "className": "car",
+                        "confidence": 0.94,
+                        "x1": 1,
+                        "y1": 2,
+                        "x2": 20,
+                        "y2": 18,
+                    },
+                    {
+                        "className": "car",
+                        "confidence": 0.82,
+                        "x1": 8,
+                        "y1": 4,
+                        "x2": 30,
+                        "y2": 22,
+                    },
+                ],
+                "carCount": 2,
+            },
+        )
+        self.assertEqual(
+            self.detector.detect_cars.call_args.args[0].shape[:2],
+            (24, 32),
+        )
+        self.assertEqual(
+            self.detector.detect_cars.call_args.kwargs["conf_threshold"],
+            0.6,
+        )
+        self.assertEqual(self.client.get("/api/history").json()["total"], 0)
+        dashboard = self.client.get("/api/dashboard/summary").json()
+        self.assertEqual(dashboard["totalVehiclesSubmitted"], 0)
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            for table in (
+                "inspection_history",
+                "detection_results",
+                "detection_staging_images",
+                "images",
+            ):
+                self.assertEqual(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {table}"
+                    ).fetchone()[0],
+                    0,
+                    table,
+                )
+
+    def test_live_frame_returns_empty_detections_without_persistence(self) -> None:
+        self.detector.detect_cars.return_value = []
+
+        response = self.client.post(
+            "/api/detect/frame",
+            files={"file": ("empty.png", image_bytes(), "image/png")},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"detections": [], "carCount": 0})
+        self.assertEqual(self.client.get("/api/history").json()["total"], 0)
+
+    def test_live_frame_validates_confidence_file_type_and_size(self) -> None:
+        invalid_confidence = self.client.post(
+            "/api/detect/frame?conf=0.96",
+            files={"file": ("frame.png", image_bytes(), "image/png")},
+        )
+        self.assertEqual(invalid_confidence.status_code, 400)
+        self.assertIsInstance(invalid_confidence.json()["detail"], str)
+
+        non_numeric_confidence = self.client.post(
+            "/api/detect/frame?conf=high",
+            files={"file": ("frame.png", image_bytes(), "image/png")},
+        )
+        self.assertEqual(non_numeric_confidence.status_code, 422)
+        self.assertIsInstance(non_numeric_confidence.json()["detail"], str)
+
+        missing_file = self.client.post("/api/detect/frame")
+        self.assertEqual(missing_file.status_code, 422)
+        self.assertIsInstance(missing_file.json()["detail"], str)
+
+        invalid_image = self.client.post(
+            "/api/detect/frame",
+            files={"file": ("frame.png", b"not an image", "image/png")},
+        )
+        self.assertEqual(invalid_image.status_code, 400)
+        self.assertIsInstance(invalid_image.json()["detail"], str)
+
+        unsupported_image = self.client.post(
+            "/api/detect/frame",
+            files={"file": ("frame.gif", image_bytes("GIF"), "image/gif")},
+        )
+        self.assertEqual(unsupported_image.status_code, 415)
+        self.assertIsInstance(unsupported_image.json()["detail"], str)
+
+        oversized_file = self.client.post(
+            "/api/detect/frame",
+            files={
+                "file": (
+                    "frame.png",
+                    b"x" * (web_app.MAX_UPLOAD_BYTES + 1),
+                    "image/png",
+                )
+            },
+        )
+        self.assertEqual(oversized_file.status_code, 413)
+        self.assertIsInstance(oversized_file.json()["detail"], str)
+
+    def test_live_frame_returns_explicit_error_when_inference_fails(self) -> None:
+        self.detector.detect_cars.side_effect = RuntimeError("model failure")
+
+        with self.assertLogs("web_app", level="ERROR"):
+            response = self.client.post(
+                "/api/detect/frame",
+                files={"file": ("frame.png", image_bytes(), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            response.json(),
+            {"detail": "Live frame detection failed"},
+        )
+        self.assertEqual(self.client.get("/api/history").json()["total"], 0)
+
     def test_delete_detection_task_removes_linked_labels_and_annotations(self) -> None:
         dataset_class = self.client.post(
             "/api/dataset/classes",
@@ -1262,6 +1393,20 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(web_app.history[0]["status"], "ล้มเหลว")
 
     def test_cors_allows_detection_portal_origins(self) -> None:
+        live_frame_preflight = self.client.options(
+            "/api/detect/frame",
+            headers={
+                "Origin": "http://localhost:5222",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertEqual(live_frame_preflight.status_code, 200)
+        self.assertEqual(
+            live_frame_preflight.headers["access-control-allow-origin"],
+            "http://localhost:5222",
+        )
+
         for origin in (
             "http://localhost:5222",
             "http://127.0.0.1:5222",
